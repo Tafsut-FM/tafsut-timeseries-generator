@@ -4326,4 +4326,2253 @@ class LatentCalendarLayer:
 						if joint > joint_cap + 1e-9:
 							continue
 
-					# Exact str
+					# Exact structural relationships must survive discrete realization exactly.
+					is_structural = kind in ("slot", "motif_slot", "motif", "piecewise", "event_mix")
+					if is_structural and is_exact and abs(candidate - round(candidate)) > 1e-9:
+						continue
+					if not self._period_is_valid(candidate, T, C, kind, config):
+						continue
+
+					candidate_grid: Optional[dict] = None
+					if kind in ("slot", "motif_slot", "motif"):
+						candidate_grid = self._grid_align_structural_period(float(candidate), T, C, kind, config, rng)
+						snap = abs(float(candidate_grid["period_snap_relative_error"]))
+						max_snap = float(config.schedule_structural_period_max_grid_snap_rel)
+						if snap > max_snap or (is_exact and snap > 1e-12):
+							coupling_grid_rejections += 1
+							continue
+						candidate = float(candidate_grid["period"])
+					elif kind == "piecewise":
+						min_period = max(2, int(config.schedule_piecewise_n_blocks_range[0])) * max(1, int(config.schedule_piecewise_min_block_samples))
+						proposed = float(candidate)
+						realized = float(max(min_period, int(round(proposed))))
+						if not self._period_is_valid(realized, T, C, kind, config):
+							coupling_grid_rejections += 1
+							continue
+						candidate_grid = {
+							"grid_aligned": True,
+							"period": realized,
+							"target_period_before_grid": proposed,
+							"period_snap_relative_error": float((realized - proposed) / max(abs(proposed), 1e-12)),
+							"min_samples_per_block": int(config.schedule_piecewise_min_block_samples),
+						}
+						snap = abs(float(candidate_grid["period_snap_relative_error"]))
+						max_snap = float(config.schedule_structural_period_max_grid_snap_rel)
+						if snap > max_snap or (is_exact and snap > 1e-12):
+							coupling_grid_rejections += 1
+							continue
+						candidate = realized
+					elif kind == "event_mix":
+						min_period = max(2, int(config.schedule_event_min_width_samples) + 1)
+						proposed = float(candidate)
+						if proposed < float(min_period):
+							realized = float(min_period)
+						else:
+							realized = float(int(round(proposed)))
+						if not self._period_is_valid(realized, T, C, kind, config):
+							coupling_grid_rejections += 1
+							continue
+						candidate_grid = {
+							"grid_aligned": True,
+							"period": realized,
+							"target_period_before_grid": proposed,
+							"period_snap_relative_error": float((realized - proposed) / max(abs(proposed), 1e-12)),
+							"min_event_width_samples": int(config.schedule_event_min_width_samples),
+						}
+						snap = abs(float(candidate_grid["period_snap_relative_error"]))
+						max_snap = float(config.schedule_structural_period_max_grid_snap_rel)
+						if snap > max_snap or (is_exact and snap > 1e-12):
+							coupling_grid_rejections += 1
+							continue
+						candidate = realized
+
+					period = float(candidate)
+					grid_prior = candidate_grid
+					coupled_to = P_parent
+					coupling_source = source
+					coupled_to_basis_index = parent_basis_index
+					coupled_ratio = float(ratio)
+					coupled_ratio_requested = float(ratio)
+					coupling_mode = str(direction)
+					coupling_ratio_mode = str(ratio_mode)
+					break
+
+			if period is None:
+				if kind in ("motif_slot", "motif"):
+					period = self._sample_motif_period(T, C, config, rng)
+				elif kind == "slot":
+					period = self._sample_grid_slot_target_period(T, C, config, rng)
+				elif kind == "piecewise":
+					min_blocks = max(2, int(config.schedule_piecewise_n_blocks_range[0]))
+					min_period = min_blocks * max(1, int(config.schedule_piecewise_min_block_samples))
+					max_period = int(np.floor(min(float(T), float(C) / max(float(config.schedule_generic_min_visible_cycles), 1e-12))))
+					if max_period < min_period:
+						raise ValueError("PiecewiseTemplate has no feasible grid-aligned period support")
+					period = float(_inclusive_int(rng, (min_period, max_period)))
+				elif kind == "event_mix":
+					min_period = max(2, int(config.schedule_event_min_width_samples) + 1)
+					max_period = int(np.floor(min(float(T), float(C) / max(float(config.schedule_generic_min_visible_cycles), 1e-12))))
+					if max_period < min_period:
+						raise ValueError("EventMixTemplate has no feasible grid-aligned period support")
+					period = float(_inclusive_int(rng, (min_period, max_period)))
+				else:
+					period = self._sample_generic_period(T, C, rng, config=config)
+
+			# Equal-slot structural grammars live on the observation grid.  Keep the
+			# continuous/coupled proposal only as a target, then realize an integer
+			# number of samples per slot. Calendar archetypes already supply their
+			# slot count/width, but are normalized here as well for one invariant.
+			if kind in ("slot", "motif_slot", "motif"):
+				if motif_prior is not None:
+					n_slots = int(motif_prior["n_slots"])
+					slot_width = max(1, int(motif_prior["slot_width"]))
+					grid_prior = {
+						"grid_aligned": True,
+						"n_slots": n_slots,
+						"slot_width": slot_width,
+						"period": float(n_slots * slot_width),
+						"target_period_before_grid": float(period),
+						"period_snap_relative_error": float((n_slots * slot_width - float(period)) / max(abs(float(period)), 1e-12)),
+						"min_samples_per_slot": int(config.schedule_motif_min_samples_per_slot),
+					}
+				elif grid_prior is None:
+					grid_prior = self._grid_align_structural_period(
+						float(period), T, C, kind, config, rng,
+					)
+				period = float(grid_prior["period"])
+				if coupled_to is not None and coupling_mode is not None:
+					if coupling_mode == "subcycle":
+						coupled_ratio = float(coupled_to / max(period, 1e-12))
+					else:
+						coupled_ratio = float(period / max(coupled_to, 1e-12))
+
+			if kind == "piecewise":
+				min_period = max(2, int(config.schedule_piecewise_n_blocks_range[0])) * max(1, int(config.schedule_piecewise_min_block_samples))
+				proposed = float(period)
+				period = float(max(min_period, int(round(proposed))))
+				if not self._period_is_valid(period, T, C, kind, config):
+					raise ValueError(f"No valid grid-aligned PiecewiseTemplate period near {proposed}")
+				grid_prior = {
+					"grid_aligned": True,
+					"period": float(period),
+					"target_period_before_grid": proposed,
+					"period_snap_relative_error": float((period - proposed) / max(abs(proposed), 1e-12)),
+					"min_samples_per_block": int(config.schedule_piecewise_min_block_samples),
+				}
+				if coupled_to is not None and coupling_mode is not None:
+					if abs(float(grid_prior["period_snap_relative_error"])) > float(config.schedule_structural_period_max_grid_snap_rel):
+						# Defensive fallback: an unrepresentable coupled proposal must not be
+						# relabeled independent while retaining the distorted period. Draw a
+						# fresh independent feasible period instead.
+						max_period = int(np.floor(min(float(T), float(C) / max(float(config.schedule_generic_min_visible_cycles), 1e-12))))
+						if max_period < min_period:
+							raise ValueError("PiecewiseTemplate has no feasible independent fallback period")
+						period = float(_inclusive_int(rng, (min_period, max_period)))
+						grid_prior = {
+							"grid_aligned": True,
+							"period": period,
+							"target_period_before_grid": period,
+							"period_snap_relative_error": 0.0,
+							"min_samples_per_block": int(config.schedule_piecewise_min_block_samples),
+						}
+						coupled_to = None
+						coupled_ratio = None
+						coupled_ratio_requested = None
+						coupling_mode = None
+						coupling_ratio_mode = None
+						coupling_source = None
+						coupled_to_basis_index = None
+					else:
+						if coupling_mode == "subcycle":
+							coupled_ratio = float(coupled_to / max(period, 1e-12))
+						else:
+							coupled_ratio = float(period / max(coupled_to, 1e-12))
+
+			if kind == "event_mix":
+				min_period = max(2, int(config.schedule_event_min_width_samples) + 1)
+				proposed = float(period)
+				period = float(max(min_period, int(round(proposed))))
+				if not self._period_is_valid(period, T, C, kind, config):
+					raise ValueError(f"No valid grid-aligned EventMixTemplate period near {proposed}")
+				grid_prior = {
+					"grid_aligned": True,
+					"period": float(period),
+					"target_period_before_grid": proposed,
+					"period_snap_relative_error": float((period - proposed) / max(abs(proposed), 1e-12)),
+					"min_event_width_samples": int(config.schedule_event_min_width_samples),
+				}
+				if coupled_to is not None and coupling_mode is not None:
+					if abs(float(grid_prior["period_snap_relative_error"])) > float(config.schedule_structural_period_max_grid_snap_rel):
+						# Same defensive policy as PiecewiseTemplate: discard both the
+						# relationship and its distorted proposal, then resample independently.
+						max_period = int(np.floor(min(float(T), float(C) / max(float(config.schedule_generic_min_visible_cycles), 1e-12))))
+						if max_period < min_period:
+							raise ValueError("EventMixTemplate has no feasible independent fallback period")
+						period = float(_inclusive_int(rng, (min_period, max_period)))
+						grid_prior = {
+							"grid_aligned": True,
+							"period": period,
+							"target_period_before_grid": period,
+							"period_snap_relative_error": 0.0,
+							"min_event_width_samples": int(config.schedule_event_min_width_samples),
+						}
+						coupled_to = None
+						coupled_ratio = None
+						coupled_ratio_requested = None
+						coupling_mode = None
+						coupling_ratio_mode = None
+						coupling_source = None
+						coupled_to_basis_index = None
+					else:
+						if coupling_mode == "subcycle":
+							coupled_ratio = float(coupled_to / max(period, 1e-12))
+						else:
+							coupled_ratio = float(period / max(coupled_to, 1e-12))
+
+			phase_offset = rng.uniform(0.0, period)
+			lo, hi = config.schedule_strength_log_range
+			lo = max(float(lo), 1e-6)
+			hi = max(float(hi), lo * (1.0 + 1e-6))
+			strength = float(np.exp(rng.uniform(np.log(lo), np.log(hi))))
+			template = self._sample_template(
+				kind, period, config, rng, motif_prior=motif_prior, grid_prior=grid_prior,
+				T=T, context_length=C, phase_offset=phase_offset,
+			)
+			comp = LatentCalendarBasis(
+				period=period,
+				template=template,
+				phase_offset=phase_offset,
+				strength=strength,
+			)
+
+			comp._coupled_to = coupled_to  # type: ignore[attr-defined]
+			comp._coupling_source = coupling_source  # type: ignore[attr-defined]
+			comp._coupled_to_basis_index = coupled_to_basis_index  # type: ignore[attr-defined]
+			comp._coupled_ratio = coupled_ratio  # type: ignore[attr-defined]
+			comp._coupled_ratio_requested = coupled_ratio_requested  # type: ignore[attr-defined]
+			comp._coupling_mode = coupling_mode  # type: ignore[attr-defined]
+			comp._coupling_ratio_mode = coupling_ratio_mode  # type: ignore[attr-defined]
+			if coupling_ratio_mode is None:
+				comp._relationship_class = "independent"  # type: ignore[attr-defined]
+			elif str(coupling_ratio_mode).endswith("_exact"):
+				comp._relationship_class = "commensurate_exact"  # type: ignore[attr-defined]
+			else:
+				comp._relationship_class = "jittered_ratio"  # type: ignore[attr-defined]
+			comp._grid_prior = grid_prior  # type: ignore[attr-defined]
+			comp._coupling_grid_rejections = int(coupling_grid_rejections)  # type: ignore[attr-defined]
+
+			self._maybe_attach_cycle_state_process(comp, kind, T, config, rng)
+			components.append(comp)
+		return components
+
+	@staticmethod
+	def _sample_period_ratio(
+			config: "GeneratorConfig", rng: np.random.Generator,
+	) -> Tuple[float, str]:
+		"""Sample a period ratio with explicit exact-vs-jittered semantics.
+
+		``integer`` and ``rational`` return exact sampled ratios with no lognormal
+		jitter. ``log_uniform`` is the intentionally non-commensurate/jittered
+		branch and may receive ``schedule_period_ratio_jitter_sigma``.
+		"""
+		mode = str(_weighted_choice(config.schedule_period_ratio_mode_weights, rng))
+		if mode == "integer":
+			lo, hi = config.schedule_period_integer_ratio_range
+			ratio = float(_inclusive_int(rng, (max(2, int(lo)), max(2, int(hi)))))
+			return ratio, "integer_exact"
+		if mode == "rational":
+			nlo, nhi = config.schedule_period_rational_num_range
+			dlo, dhi = config.schedule_period_rational_den_range
+			num = int(_inclusive_int(rng, (max(1, int(nlo)), max(1, int(nhi)))))
+			den = int(_inclusive_int(rng, (max(1, int(dlo)), max(1, int(dhi)))))
+			from math import gcd
+			g = gcd(num, den)
+			num //= g; den //= g
+			ratio = float(num) / float(den)
+			if ratio < 1.0:
+				ratio = 1.0 / max(ratio, 1e-12)
+			return ratio, "rational_exact"
+
+		lo, hi = config.schedule_period_ratio_range
+		lo = max(float(lo), 1.0001)
+		hi = max(float(hi), lo * (1.0 + 1e-6))
+		ratio = float(np.exp(rng.uniform(np.log(lo), np.log(hi))))
+		sigma = max(0.0, float(config.schedule_period_ratio_jitter_sigma))
+		if sigma > 0.0:
+			ratio *= float(np.exp(rng.normal(0.0, sigma)))
+		ratio = float(np.clip(ratio, lo, hi))
+		return ratio, ("log_uniform_jittered" if sigma > 0.0 else "log_uniform")
+
+	def _maybe_attach_cycle_state_process(
+			self,
+			comp: LatentCalendarBasis,
+			kind: str,
+			T: int,
+			config: "GeneratorConfig",
+			rng: np.random.Generator,
+	) -> None:
+		"""Optionally attach a cycle-level template-switching process.
+
+        This is the explicit phase-grammar rupture mechanism: the rendered
+        template can change only at latent cycle boundaries, teaching that
+        repeated structure can persist and then break without date semantics.
+        """
+		if not (config.schedule_cycle_state_enabled
+				and float(config.schedule_cycle_state_prob) > 0.0
+				and rng.random() < float(config.schedule_cycle_state_prob)):
+			return
+
+		t_arr = np.arange(T, dtype=float)
+		cycle_idx = np.floor((t_arr + comp.phase_offset) / comp.period).astype(int)
+		cycles = np.unique(cycle_idx)
+		if len(cycles) < 3:
+			return
+
+		lo, hi = config.schedule_cycle_state_n_states_range
+		n_states = _inclusive_int(rng, (max(2, int(lo)), max(2, int(hi))))
+		n_states = int(min(n_states, len(cycles)))
+		grid_prior = getattr(comp, "_grid_prior", None)
+		templates = [comp.template] + [
+			self._sample_template(kind, comp.period, config, rng, grid_prior=grid_prior)
+			for _ in range(n_states - 1)
+		]
+
+		d_lo, d_hi = config.schedule_cycle_state_dwell_cycles_range
+		d_lo = max(1, int(d_lo))
+		d_hi = max(d_lo, int(d_hi))
+		states: List[int] = []
+		current = int(rng.integers(0, n_states))
+		while len(states) < len(cycles):
+			dwell = _inclusive_int(rng, (d_lo, d_hi))
+			states.extend([current] * dwell)
+			if n_states > 1:
+				choices = [j for j in range(n_states) if j != current]
+				current = int(rng.choice(choices))
+		states = states[:len(cycles)]
+
+		comp._state_templates = templates  # type: ignore[attr-defined]
+		comp._cycle_state_min = int(cycles[0])  # type: ignore[attr-defined]
+		comp._cycle_states = states  # type: ignore[attr-defined]
+
+	@staticmethod
+	def _period_is_valid(
+			period: float, T: int, C: int, kind: str, config: "GeneratorConfig",
+	) -> bool:
+		"""Cheap visibility & slot-width check used by period coupling.
+
+        Mirrors the constraints inside _sample_generic_period and
+        _sample_motif_period so that a coupled candidate period that
+        would otherwise be rejected by those samplers is rejected
+        before being committed to a component. Visibility is measured
+        against the forecast context length C, because a univariate
+        model must infer latent phase from the observed context alone.
+        """
+		if not np.isfinite(period) or period < 2.0:
+			return False
+		if period > float(T):
+			return False
+
+		context_len = max(float(C), 1.0)
+		if kind in ("motif_slot", "motif"):
+			# Mirror _sample_motif_period exactly: both the configured P/C support
+			# and visible-cycle support constrain coupled candidates. Previously only
+			# the weak minimum-visible-cycles floor was checked, allowing coupling to
+			# bypass most of the motif prior.
+			frac_lo, frac_hi = config.schedule_motif_period_frac_range
+			cyc_lo, cyc_hi = config.schedule_motif_visible_cycles_range
+			frac_lo, frac_hi = float(frac_lo), float(frac_hi)
+			cyc_lo, cyc_hi = float(cyc_lo), float(cyc_hi)
+			lo_p = max(2.0, frac_lo * context_len, context_len / max(cyc_hi, 1e-6))
+			hi_p = min(frac_hi * context_len, context_len / max(cyc_lo, 1e-6), float(T))
+			if hi_p < lo_p:
+				# Same fallback as _sample_motif_period for incompatible user ranges.
+				lo_p = max(2.0, context_len / max(cyc_hi, 1e-6))
+				hi_p = max(lo_p, min(context_len / max(cyc_lo, 1e-6), float(T)))
+			if period < lo_p - 1e-9 or period > hi_p + 1e-9:
+				return False
+			if context_len / period < float(config.schedule_motif_min_visible_cycles):
+				return False
+			# Motif slot-count feasibility (per _sample_motif_n_slots).
+			min_frac = max(float(config.schedule_motif_min_slot_frac_of_period), 1e-6)
+			max_frac = max(float(config.schedule_motif_max_slot_frac_of_period), min_frac)
+			lo_n = max(2, int(np.ceil(1.0 / max_frac)))
+			hi_n = int(np.floor(1.0 / min_frac))
+			if hi_n < lo_n:
+				return False
+		else:
+			if context_len / period < float(config.schedule_generic_min_visible_cycles):
+				return False
+		return True
+
+	def _sample_generic_period(
+			self, T: int, C: int, rng: np.random.Generator,
+			config: Optional["GeneratorConfig"] = None,
+	) -> float:
+		"""
+        Sample a generic schedule period log-uniformly over [2, min(T, C/min_vis)],
+        filtered to C/P >= schedule_generic_min_visible_cycles. Frequency-agnostic
+        and shared by non-motif templates. The visibility floor (default 3.0)
+        ensures a multi-slot template repeats enough times in the model context
+        to be inferable from values alone.
+        """
+		if config is not None:
+			min_vis = float(config.schedule_generic_min_visible_cycles)
+		else:
+			min_vis = 3.0
+		context_len = max(float(C), 3.0)
+		hi_period = min(float(T), context_len / max(min_vis, 1e-6))
+		hi_period = max(hi_period, 2.0)
+		log_lo = np.log(2.0)
+		log_hi = np.log(max(hi_period, 2.0001))
+		for _ in range(20):
+			P = float(np.exp(rng.uniform(log_lo, log_hi)))
+			if P >= 2.0 and P <= float(T) and context_len / P >= min_vis:
+				return P
+		return max(2.0, min(float(T), context_len / max(min_vis * 2.0, 4.0)))
+
+	def _sample_grid_slot_target_period(
+			self, T: int, C: int, config: "GeneratorConfig", rng: np.random.Generator,
+	) -> float:
+		"""Sample the continuous target for SlotTemplate from its feasible grid support.
+
+		The legacy generic sampler started at period 2, which is impossible for an
+		equal-slot grammar once every slot must receive several samples. Starting
+		at the smallest feasible grid period avoids collapsing a large amount of
+		probability mass onto that lower boundary during subsequent snapping.
+		"""
+		n_slots = self._structural_slot_count_candidates("slot", config)
+		if not n_slots:
+			raise ValueError("No legal slot counts for SlotTemplate")
+		min_width = max(1, int(config.schedule_slot_min_samples_per_slot))
+		lo = float(min(n_slots) * min_width)
+		context_len = max(float(C), 1.0)
+		hi = min(float(T), context_len / max(float(config.schedule_generic_min_visible_cycles), 1e-12))
+		if hi < lo:
+			raise ValueError(
+				f"SlotTemplate grid support is empty: minimum period {lo:g} exceeds maximum {hi:g}"
+			)
+		if hi <= lo * (1.0 + 1e-12):
+			return lo
+		return float(np.exp(rng.uniform(np.log(lo), np.log(hi))))
+
+	def _sample_motif_period(
+			self, T: int, C: int, config: "GeneratorConfig", rng: np.random.Generator,
+	) -> float:
+		"""
+        Sample a motif period from scale-free constraints tied to context length.
+
+        The period is constrained both by P/C and by the number of visible
+        cycles C/P, so motif cycles are learnable from the univariate context
+        without using absolute period lengths.
+        """
+		frac_lo, frac_hi = config.schedule_motif_period_frac_range
+		cyc_lo, cyc_hi = config.schedule_motif_visible_cycles_range
+		T_float = max(float(T), 3.0)
+		C_float = max(float(C), 3.0)
+
+		lo = max(2.0, float(frac_lo) * C_float, C_float / max(float(cyc_hi), 1e-6))
+		hi = min(float(frac_hi) * C_float, C_float / max(float(cyc_lo), 1e-6), T_float)
+		if hi < lo:
+			# Fall back to the broad context-visibility range if the user gives
+			# incompatible relative motif constraints.
+			lo = max(2.0, C_float / max(float(cyc_hi), 1e-6))
+			hi = max(lo, min(C_float / max(float(cyc_lo), 1e-6), T_float))
+
+		return float(np.exp(rng.uniform(np.log(lo), np.log(hi))))
+
+	@staticmethod
+	def _calendar_counts(pattern: str, n_slots: int) -> List[int]:
+		"""Return positive symbol counts for a closed-set calendar archetype."""
+		if pattern == "workweek_5_2" and n_slots == 7:
+			return [5, 2]
+		if pattern == "weekend_2_5" and n_slots == 7:
+			return [2, 5]
+		if pattern == "work_20_8" and n_slots == 28:
+			return [20, 8]
+		if pattern == "balanced_3":
+			base = [n_slots // 3] * 3
+			for i in range(n_slots - sum(base)):
+				base[i % 3] += 1
+			return [max(1, int(c)) for c in base]
+		return [max(1, n_slots // 2), max(1, n_slots - max(1, n_slots // 2))]
+
+	def _sample_calendar_motif(
+			self,
+			T: int,
+			C: int,
+			config: "GeneratorConfig",
+			rng: np.random.Generator,
+	) -> Optional[dict]:
+		"""Try a closed-set calendar-archetype motif prior.
+
+		The archetype picks slot count, symbol-count prior, layout prior, and local
+		shape overrides. Candidate periods are still validated against the same
+		context-visibility and motif slot-width constraints as generic motifs.
+		"""
+		lo_slots, hi_slots = config.schedule_motif_n_slots_range
+		min_frac = max(float(config.schedule_motif_min_slot_frac_of_period), 1e-6)
+		max_frac = max(float(config.schedule_motif_max_slot_frac_of_period), min_frac)
+		slot_values = tuple(int(v) for v in config.schedule_calendar_slot_width_values if int(v) > 0)
+		if not slot_values:
+			return None
+		for _ in range(20):
+			archetype_name = _weighted_choice(config.schedule_calendar_archetype_weights, rng)
+			archetype = _CALENDAR_ARCHETYPES.get(str(archetype_name))
+			if archetype is None:
+				continue
+			n_slots = int(archetype["n_slots"])
+			if n_slots < int(lo_slots) or n_slots > int(hi_slots):
+				continue
+			frac = 1.0 / max(n_slots, 1)
+			if frac < min_frac or frac > max_frac:
+				continue
+			min_width = max(1, int(config.schedule_motif_min_samples_per_slot))
+			slot_width = max(min_width, int(slot_values[int(rng.integers(0, len(slot_values)))]))
+			if (float(config.schedule_calendar_slot_width_jitter_prob) > 0.0
+					and rng.random() < float(config.schedule_calendar_slot_width_jitter_prob)):
+				slot_width = max(
+					min_width,
+					int(round(slot_width * float(np.exp(rng.normal(0.0, 0.06))))),
+				)
+			period = float(n_slots * slot_width)
+			if not self._period_is_valid(period, T, C, "motif_slot", config):
+				continue
+			counts = self._calendar_counts(str(archetype.get("count_pattern", "")), n_slots)
+			if sum(counts) != n_slots or any(c <= 0 for c in counts):
+				continue
+			return {
+				"period": period,
+				"calendar_archetype": str(archetype_name),
+				"slot_width": slot_width,
+				"n_slots": n_slots,
+				"counts": [int(c) for c in counts],
+				"layout_weights": dict(archetype.get("layout_weights", config.schedule_motif_layout_weights)),
+				"shape_overrides": dict(archetype.get("shape_overrides", {})),
+			}
+		return None
+
+	def _sample_template(
+			self,
+			kind: str,
+			period: float,
+			config: "GeneratorConfig",
+			rng: np.random.Generator,
+			motif_prior: Optional[dict] = None,
+			grid_prior: Optional[dict] = None,
+			T: Optional[int] = None,
+			context_length: Optional[int] = None,
+			phase_offset: Optional[float] = None,
+	) -> Union[SlotTemplate, PiecewiseTemplate, EventMixTemplate, MotifSlotTemplate, CanonicalWaveTemplate]:
+		if kind == "slot":
+			return self._sample_slot(period, config, rng, grid_prior=grid_prior)
+		elif kind == "piecewise":
+			return self._sample_piecewise(rng, config=config, period=period)
+		elif kind == "event_mix":
+			return self._sample_event_mix(
+				config, rng, period=period, T=T,
+				context_length=context_length, phase_offset=phase_offset,
+			)
+		elif kind in ("motif_slot", "motif"):
+			return self._sample_motif_slot(
+				period, config, rng, motif_prior=motif_prior, grid_prior=grid_prior,
+			)
+		elif kind in ("canonical_wave", "wave"):
+			return self._sample_canonical_wave(config, rng)
+		else:
+			raise ValueError(
+				f"Unknown schedule template kind {kind!r}. "
+				"Expected slot | piecewise | event_mix | motif_slot | canonical_wave."
+			)
+
+	@staticmethod
+	def _sample_canonical_wave(
+			config: "GeneratorConfig",
+			rng: np.random.Generator,
+	) -> CanonicalWaveTemplate:
+		"""Sample a conservative canonical waveform template."""
+		waveform = str(_weighted_choice(config.schedule_canonical_wave_shape_weights, rng))
+		amp_lo, amp_hi = config.schedule_canonical_wave_amplitude_range
+		amp_lo = max(float(amp_lo), 1e-6)
+		amp_hi = max(float(amp_hi), amp_lo * (1.0 + 1e-6))
+		amplitude = float(rng.uniform(amp_lo, amp_hi))
+		bias = float(rng.uniform(*config.schedule_canonical_wave_bias_range))
+		duty = 0.5
+		if waveform == "square":
+			d_lo, d_hi = config.schedule_canonical_wave_duty_range
+			d_lo = float(np.clip(d_lo, 0.05, 0.95))
+			d_hi = float(np.clip(d_hi, 0.05, 0.95))
+			if d_lo > d_hi:
+				d_lo, d_hi = d_hi, d_lo
+			duty = float(rng.uniform(d_lo, d_hi))
+		return CanonicalWaveTemplate(
+			waveform=waveform, amplitude=amplitude, bias=bias, duty=duty,
+		)
+
+	@staticmethod
+	def _sample_slot(
+			period: float,
+			config: "GeneratorConfig",
+			rng: np.random.Generator,
+			grid_prior: Optional[dict] = None,
+	) -> SlotTemplate:
+		"""Sample a typed SlotTemplate (item 15).
+
+        Sample n_types from config.schedule_typed_n_types_weights (default
+        biased toward 2 — low-cardinality phase symbols are one possible case).
+        Each type gets one level shared across all its slots. Sparsity
+        controls the probability that a type's level is zero (creating
+        binary or sparse-typed patterns like "active-type / off-type").
+        Layout grammar is shared with motif templates (item 18).
+        """
+		# LatentCalendarLayer supplies a grid prior so period = n_slots * slot_width.
+		# Direct/backward-compatible calls may omit it and retain legacy slot-count sampling.
+		if grid_prior is not None:
+			n_slots = int(grid_prior["n_slots"])
+			slot_width = int(grid_prior["slot_width"])
+		else:
+			n_slots_lo, n_slots_hi = config.schedule_slot_n_slots_range
+			n_slots = _inclusive_int(rng, (max(2, int(n_slots_lo)), max(2, int(n_slots_hi))))
+			slot_width = None
+
+		active_frac_range = getattr(config, "schedule_slot_active_frac_range", None)
+		if active_frac_range is not None:
+			lo_f, hi_f = active_frac_range
+			lo_f = float(np.clip(lo_f, 0.0, 1.0))
+			hi_f = float(np.clip(max(hi_f, lo_f), lo_f, 1.0))
+			# Quantize the requested duty to an integer number of active slots while
+			# respecting the configured duty interval whenever that interval contains
+			# at least one realizable slot count. This avoids round() pushing low-duty
+			# branches above their configured upper bound.
+			min_active = max(1, int(np.ceil(lo_f * n_slots - 1e-12)))
+			max_active = min(max(1, n_slots - 1), int(np.floor(hi_f * n_slots + 1e-12)))
+			if max_active < min_active:
+				# No discrete duty lies inside the requested interval; choose the nearest
+				# legal support count and retain requested/realized metadata explicitly.
+				mid = 0.5 * (lo_f + hi_f)
+				min_active = max_active = int(np.clip(round(mid * n_slots), 1, max(1, n_slots - 1)))
+			active_frac = float(rng.uniform(lo_f, hi_f)) if hi_f > lo_f else lo_f
+			n_active = int(np.clip(round(active_frac * n_slots), min_active, max_active))
+			realized_active_frac = float(n_active / max(n_slots, 1))
+			B = float(rng.uniform(*config.schedule_slot_B_range))
+			active_symbol = 0
+			off_symbol = 1
+			# Use the existing layout grammar over two typed counts so the active
+			# window may be contiguous, rotated, bursty, or clustered depending
+			# on branch settings, but its duty cycle is controlled explicitly.
+			layout = _weighted_choice(config.schedule_motif_layout_weights, rng)
+			symbols = _layout_typed_symbols([n_active, n_slots - n_active], layout, rng)
+			levels = [B, 0.0] if active_symbol == 0 else [0.0, B]
+			return SlotTemplate(
+				symbols=symbols, levels=levels, layout=str(layout), slot_width=slot_width,
+				requested_active_frac=float(active_frac),
+				realized_active_frac=float(realized_active_frac),
+			)
+
+		max_types = max(2, n_slots)
+		n_types = _sample_n_types(
+			rng, config.schedule_typed_n_types_weights, max_types,
+		)
+		n_types = min(n_types, n_slots)  # can't have more types than slots
+
+		# Per-type level. Sparsity decides whether a type is "off" (level 0)
+		# or "on" (level ±B). At least one type is on.
+		sparsity = float(rng.uniform(*config.schedule_slot_sparsity_range))
+		levels: List[float] = []
+		any_on = False
+		for _ in range(n_types):
+			if rng.random() < sparsity:
+				# On: ±B by default.  Structure-focused low-duty gates can
+				# request positive-only levels so min/max gating keeps the
+				# zero baseline outside active windows instead of inverting it.
+				B = float(rng.uniform(*config.schedule_slot_B_range))
+				sign = 1.0 if bool(getattr(config, "schedule_slot_positive_only", False)) else (-1.0 if rng.random() < 0.5 else 1.0)
+				levels.append(sign * B)
+				any_on = True
+			else:
+				levels.append(0.0)
+		if not any_on:
+			B = float(rng.uniform(*config.schedule_slot_B_range))
+			sign = 1.0 if bool(getattr(config, "schedule_slot_positive_only", False)) else (-1.0 if rng.random() < 0.5 else 1.0)
+			levels[int(rng.integers(0, n_types))] = sign * B
+
+		counts = _sample_typed_counts(n_slots, n_types, rng)
+		layout = _weighted_choice(config.schedule_motif_layout_weights, rng)
+		symbols = _layout_typed_symbols(counts, layout, rng)
+		return SlotTemplate(
+			symbols=symbols, levels=levels, layout=str(layout), slot_width=slot_width,
+		)
+
+	@staticmethod
+	def _sample_piecewise(
+		rng: np.random.Generator,
+		config: Optional["GeneratorConfig"] = None,
+		period: Optional[float] = None,
+	) -> PiecewiseTemplate:
+		"""Sample a typed grid-aligned PiecewiseTemplate.
+
+		Production structural draws use integer block lengths that sum exactly to
+		the integer basis period. Continuous ``widths`` remain supported only for
+		backward-compatible direct construction outside LatentCalendarLayer.
+		"""
+		if config is None:
+			n_blocks = _inclusive_int(rng, (2, 6))
+			level_lo, level_hi = -1.5, 1.5
+			type_weights: Dict[int, float] = {2: 0.5, 3: 0.3, 4: 0.2}
+			layout_weights: Dict[str, float] = {
+				"contiguous_blocks": 0.55, "rotated_blocks": 0.20,
+				"clustered_runs": 0.15, "random_assignment": 0.10,
+			}
+			min_block = 1
+		else:
+			lo, hi = config.schedule_piecewise_n_blocks_range
+			level_lo, level_hi = config.schedule_piecewise_level_range
+			type_weights = config.schedule_typed_n_types_weights
+			layout_weights = config.schedule_motif_layout_weights
+			min_block = max(1, int(config.schedule_piecewise_min_block_samples))
+
+		if period is None:
+			# Legacy direct sampler: keep continuous widths.
+			n_blocks = _inclusive_int(rng, (2, 6)) if config is None else _inclusive_int(
+				rng, (max(2, int(config.schedule_piecewise_n_blocks_range[0])),
+				      max(2, int(config.schedule_piecewise_n_blocks_range[1])))
+			)
+			max_types = max(2, n_blocks)
+			n_types = min(_sample_n_types(rng, type_weights, max_types), n_blocks)
+			levels = [float(rng.uniform(level_lo, level_hi)) for _ in range(n_types)]
+			counts = _sample_typed_counts(n_blocks, n_types, rng)
+			layout = _weighted_choice(layout_weights, rng)
+			symbols = _layout_typed_symbols(counts, layout, rng)
+			raw = rng.exponential(scale=1.0, size=n_blocks)
+			widths = (raw / raw.sum()).tolist()
+			return PiecewiseTemplate(symbols=symbols, levels=levels, widths=widths, layout=str(layout))
+
+		P = int(round(float(period)))
+		if abs(float(period) - P) > 1e-9:
+			raise ValueError(f"grid-aligned PiecewiseTemplate requires integer period, got {period}")
+		if P < 2 * min_block:
+			raise ValueError(f"PiecewiseTemplate period {P} is too short for two {min_block}-sample blocks")
+
+		if config is None:
+			lo_b, hi_b = 2, min(6, P // min_block)
+		else:
+			lo_b, hi_b = map(int, config.schedule_piecewise_n_blocks_range)
+			lo_b = max(2, lo_b)
+			hi_b = max(lo_b, hi_b)
+			hi_b = min(hi_b, P // min_block)
+		if hi_b < lo_b:
+			raise ValueError(
+				f"PiecewiseTemplate period {P} cannot support configured block range "
+				f"with minimum block width {min_block}"
+			)
+		n_blocks = _inclusive_int(rng, (lo_b, hi_b))
+
+		max_types = max(2, n_blocks)
+		n_types = min(_sample_n_types(rng, type_weights, max_types), n_blocks)
+		levels = [float(rng.uniform(level_lo, level_hi)) for _ in range(n_types)]
+		counts = _sample_typed_counts(n_blocks, n_types, rng)
+		layout = _weighted_choice(layout_weights, rng)
+		symbols = _layout_typed_symbols(counts, layout, rng)
+
+		# Reserve the minimum support for each block, then apportion the remaining
+		# samples according to an exponential/Dirichlet-like random composition.
+		remaining = P - n_blocks * min_block
+		lengths = np.full(n_blocks, min_block, dtype=np.int64)
+		if remaining > 0:
+			raw = rng.exponential(scale=1.0, size=n_blocks)
+			probs = raw / raw.sum()
+			extras_raw = probs * remaining
+			extras = np.floor(extras_raw).astype(np.int64)
+			left = int(remaining - int(extras.sum()))
+			if left > 0:
+				order = np.argsort(-(extras_raw - extras))
+				extras[order[:left]] += 1
+			lengths += extras
+		assert int(lengths.sum()) == P
+		return PiecewiseTemplate(
+			symbols=symbols, levels=levels, widths=None,
+			block_lengths=[int(x) for x in lengths.tolist()], layout=str(layout),
+		)
+
+	@staticmethod
+	def _sample_event_centers(
+			n_events: int, config: "GeneratorConfig", rng: np.random.Generator,
+	) -> List[float]:
+		"""Sample event centers from a non-grid phase point process."""
+		if n_events <= 0:
+			return []
+		process = _weighted_choice(config.schedule_event_center_process_weights, rng)
+
+		if process == "clustered" and n_events > 1:
+			n_clusters = _inclusive_int(rng, (1, min(3, n_events)))
+			cluster_centers = rng.random(n_clusters)
+			std = float(np.exp(rng.uniform(
+				np.log(config.schedule_event_center_cluster_std_range[0]),
+				np.log(config.schedule_event_center_cluster_std_range[1]),
+			)))
+			centers = []
+			for i in range(n_events):
+				c0 = cluster_centers[int(rng.integers(0, n_clusters))]
+				centers.append(float((c0 + rng.normal(0.0, std)) % 1.0))
+			return sorted(centers)
+
+		if process == "inhibited" and n_events > 1:
+			lo, hi = config.schedule_event_center_min_separation_range
+			min_sep = float(rng.uniform(max(0.0, lo), max(lo, hi)))
+			# Feasibility: cannot enforce more separation than the circle allows.
+			min_sep = min(min_sep, 0.90 / max(n_events, 1))
+			centers: List[float] = []
+			for _ in range(200):
+				c = float(rng.random())
+				if all(min(abs(c - x), 1.0 - abs(c - x)) >= min_sep for x in centers):
+					centers.append(c)
+					if len(centers) == n_events:
+						return sorted(centers)
+			# Fall through to uniform if rejection cannot fill all events.
+
+		if process == "dirichlet_gaps" and n_events > 1:
+			alpha = float(rng.uniform(*config.schedule_event_center_gap_alpha_range))
+			gaps = rng.dirichlet(np.full(n_events, max(alpha, 1e-3)))
+			start = float(rng.random())
+			centers = (start + np.cumsum(np.concatenate(([0.0], gaps[:-1])))) % 1.0
+			return sorted(float(c) for c in centers)
+
+		centers = rng.random(n_events)
+		return sorted(float(c) for c in centers)
+
+	@staticmethod
+	def _sample_event_mix(
+			config: "GeneratorConfig",
+			rng: np.random.Generator,
+			period: Optional[float] = None,
+			T: Optional[int] = None,
+			context_length: Optional[int] = None,
+			phase_offset: Optional[float] = None,
+	) -> EventMixTemplate:
+		"""Sample a typed EventMixTemplate (item 17).
+
+        Sample n_types from config.schedule_typed_n_types_weights (capped
+        at the number of events). Each type gets ONE EventTypeSpec with
+        amplitude/width/waveform sampled once. Then event centres are
+        sampled by a phase point process and types are assigned to centres
+        via the layout grammar shared with motif templates.
+        Two events of the same type therefore have IDENTICAL kernels —
+        only their phase positions differ.
+        """
+		n_events = _inclusive_int(rng, config.schedule_event_n_range)
+		n_events = max(1, n_events)
+
+		centers_list = LatentCalendarLayer._sample_event_centers(
+			n_events, config, rng
+		)
+		period_steps: Optional[int] = None
+		center_steps: Optional[List[int]] = None
+		if period is not None:
+			period_steps = int(round(float(period)))
+			if abs(float(period) - period_steps) > 1e-9:
+				raise ValueError(f"grid-aligned EventMixTemplate requires integer period, got {period}")
+			center_steps = [int(round(c * period_steps)) % period_steps for c in centers_list]
+			centers_list = [float(s) / float(period_steps) for s in center_steps]
+		forecast_overlap = False
+		forecast_overlap_target_t: Optional[float] = None
+		forecast_overlap_phase: Optional[float] = None
+		anchor_mode = str(getattr(config, "schedule_event_anchor_mode", "phase_random"))
+		if (n_events > 0
+				and period is not None
+				and T is not None
+				and context_length is not None
+				and float(getattr(config, "schedule_event_forecast_overlap_prob", 0.0)) > 0.0
+				and rng.random() < float(getattr(config, "schedule_event_forecast_overlap_prob", 0.0))):
+			H = max(1.0, float(getattr(config, "H", max(1, int(0.125 * int(context_length))))))
+			if anchor_mode == "forecast_tail":
+				off_lo, off_hi = getattr(config, "schedule_event_tail_peak_offset_range", (-64, -8))
+				off_lo, off_hi = int(off_lo), int(off_hi)
+				if off_lo > off_hi:
+					off_lo, off_hi = off_hi, off_lo
+				target_t = float(context_length + _inclusive_int(rng, (off_lo, off_hi)))
+			else:
+				lo_rel, hi_rel = getattr(config, "schedule_event_forecast_overlap_region", (-0.25, 1.25))
+				target_t = float(context_length) + float(rng.uniform(float(lo_rel), float(hi_rel))) * H
+			target_t = float(np.clip(target_t, 0.0, max(float(T) - 1.0, 0.0)))
+			po = float(phase_offset if phase_offset is not None else 0.0)
+			phase = float(((target_t + po) / max(float(period), 1e-6)) % 1.0)
+			idx_replace = int(rng.integers(0, n_events))
+			if period_steps is not None:
+				step = int(round(phase * period_steps)) % period_steps
+				if center_steps is None:
+					center_steps = [int(round(c * period_steps)) % period_steps for c in centers_list]
+				center_steps[idx_replace] = step
+				pairs = sorted((int(s), float(s) / float(period_steps)) for s in center_steps)
+				center_steps = [s for s, _ in pairs]
+				centers_list = [c for _, c in pairs]
+				phase = float(step) / float(period_steps)
+			else:
+				centers_list[idx_replace] = phase
+				centers_list = sorted(float(c) for c in centers_list)
+			forecast_overlap = True
+			forecast_overlap_target_t = target_t
+			forecast_overlap_phase = phase
+
+		# Number of distinct event types (small, biased toward few).
+		max_types = max(1, n_events)
+		n_types = _sample_n_types(
+			rng, config.schedule_typed_n_types_weights, max_types,
+		)
+		n_types = min(n_types, n_events)
+
+		_WAVEFORMS = ["box", "triangle", "half_sine", "gaussian",
+					  "exp_decay", "double_exp", "saw"]
+		waveform_weights = getattr(config, "schedule_event_waveform_weights", None)
+		if waveform_weights:
+			waveform_weights = {
+				str(k): float(v) for k, v in waveform_weights.items()
+				if str(k) in _WAVEFORMS and float(v) > 0.0
+			}
+			if not waveform_weights:
+				waveform_weights = None
+
+		# Sample one EventTypeSpec per type. All occurrences of this type
+		# later inherit these parameters exactly.
+		type_specs: List[EventTypeSpec] = []
+		for _ in range(n_types):
+			magnitude = _sample_kernel_amplitude(
+				rng,
+				use_log=config.schedule_event_use_log_amplitude,
+				log_range=config.schedule_event_amplitude_log_range,
+				extreme_prob=config.schedule_event_extreme_prob,
+				extreme_range=config.schedule_event_extreme_range,
+				legacy_range=config.schedule_event_amplitude_range,
+			)
+			if bool(getattr(config, "schedule_event_positive_only", False)):
+				sign = 1.0
+			else:
+				sign = -1.0 if rng.random() < config.schedule_event_type_negative_prob else 1.0
+			amp = sign * magnitude
+
+			width_steps_range = getattr(config, "schedule_event_width_steps_range", None)
+			min_width_steps = max(1, int(config.schedule_event_min_width_samples))
+			if period_steps is not None:
+				if width_steps_range is not None:
+					w_lo, w_hi = width_steps_range
+					w_lo = max(min_width_steps, int(w_lo))
+					w_hi = max(w_lo, int(w_hi))
+					base_steps = _inclusive_int(rng, (w_lo, w_hi))
+				else:
+					frac = float(rng.uniform(*config.schedule_event_width_range))
+					base_steps = max(min_width_steps, int(round(frac * period_steps)))
+				coupled_frac = _apply_width_amp_coupling(
+					float(base_steps) / float(period_steps), magnitude,
+					config.schedule_event_width_amp_coupling,
+				)
+				width_steps = int(round(coupled_frac * period_steps))
+				width_steps = int(np.clip(width_steps, min_width_steps, max(min_width_steps, int(np.floor(0.49 * period_steps)))))
+				width = float(width_steps) / float(period_steps)
+			else:
+				width_base = rng.uniform(*config.schedule_event_width_range)
+				width = _apply_width_amp_coupling(width_base, magnitude, config.schedule_event_width_amp_coupling)
+				width = float(min(max(width, 1e-4), 0.49))
+				width_steps = None
+
+			if rng.random() < config.schedule_event_type_mix_prob:
+				if waveform_weights:
+					keys = list(waveform_weights.keys())
+					if len(keys) >= 2:
+						probs = np.array([waveform_weights[k] for k in keys], dtype=float)
+						probs = probs / probs.sum()
+						wf1, wf2 = rng.choice(keys, size=2, replace=False, p=probs).tolist()
+					else:
+						wf1 = wf2 = keys[0]
+				else:
+					wf1, wf2 = rng.choice(_WAVEFORMS, size=2, replace=False).tolist()
+				w1 = float(rng.uniform(0.3, 0.7))
+				mix = {str(wf1): w1, str(wf2): 1.0 - w1}
+				type_specs.append(EventTypeSpec(
+					amplitude=float(amp), width=width,
+					waveform="box", mix=mix, width_steps=width_steps,
+				))
+			else:
+				wf = str(_weighted_choice(waveform_weights, rng) if waveform_weights else rng.choice(_WAVEFORMS))
+				type_specs.append(EventTypeSpec(
+					amplitude=float(amp), width=width,
+					waveform=wf, mix=None, width_steps=width_steps,
+				))
+
+		counts = _sample_typed_counts(n_events, n_types, rng)
+		layout = _weighted_choice(config.schedule_motif_layout_weights, rng)
+		types = _layout_typed_symbols(counts, layout, rng)
+
+		return EventMixTemplate(
+			centers=centers_list,
+			types=types,
+			type_specs=type_specs,
+			center_steps=center_steps,
+			layout=str(layout),
+			forecast_overlap=bool(forecast_overlap),
+			forecast_overlap_target_t=forecast_overlap_target_t,
+			forecast_overlap_phase=forecast_overlap_phase,
+		)
+
+	@staticmethod
+	def _sample_motif_slot(
+			period: float,
+			config: "GeneratorConfig",
+			rng: np.random.Generator,
+			motif_prior: Optional[dict] = None,
+			grid_prior: Optional[dict] = None,
+	) -> MotifSlotTemplate:
+		"""Sample a symbolic motif grammar over equal-width slots."""
+		if motif_prior is not None and "counts" in motif_prior:
+			n_slots = int(motif_prior["n_slots"])
+			counts = [int(c) for c in motif_prior["counts"]]
+			n_shapes = len(counts)
+			layout_weights = dict(motif_prior.get("layout_weights", config.schedule_motif_layout_weights))
+			shape_overrides = dict(motif_prior.get("shape_overrides", {}))
+		else:
+			if grid_prior is not None:
+				n_slots = int(grid_prior["n_slots"])
+			else:
+				n_slots = LatentCalendarLayer._sample_motif_n_slots(
+					period, config, rng
+				)
+			max_shapes = max(2, min(n_slots, max(config.schedule_typed_n_types_weights.keys())))
+			if rng.random() < config.schedule_motif_three_shape_prob and max_shapes >= 3:
+				n_shapes = _sample_n_types(
+					rng, config.schedule_typed_n_types_weights, max_shapes
+				)
+				n_shapes = max(3, min(n_shapes, max_shapes))
+			else:
+				n_shapes = min(2, n_slots)
+			counts = LatentCalendarLayer._sample_motif_counts(
+				n_slots, n_shapes, config, rng
+			)
+			layout_weights = config.schedule_motif_layout_weights
+			shape_overrides = {}
+
+		layout = _weighted_choice(layout_weights, rng)
+		symbols = LatentCalendarLayer._layout_motif_symbols(
+			counts, layout, rng
+		)
+
+		if grid_prior is not None:
+			shape_len = max(2, int(grid_prior["slot_width"]))
+		else:
+			shape_len = max(2, int(round(float(period) / max(n_slots, 1))))
+		shape_method_weights = shape_overrides.get(
+			"schedule_motif_shape_method_weights",
+			config.schedule_motif_shape_method_weights,
+		)
+		shape_bridge_prob = float(shape_overrides.get(
+			"schedule_motif_shape_bridge_prob",
+			config.schedule_motif_shape_bridge_prob,
+		))
+		shape_method_mode = str(shape_overrides.get(
+			"schedule_motif_shape_method_mode",
+			config.schedule_motif_shape_method_mode,
+		))
+		shape_segment_method_weights = shape_overrides.get(
+			"schedule_motif_shape_segment_method_weights",
+			config.schedule_motif_shape_segment_method_weights,
+		)
+
+		shapes: List[MotifShapeSpec] = []
+		all_distinct = True
+		for _ in range(n_shapes):
+			scale = LatentCalendarLayer._sample_positive_ratio(
+				config.schedule_motif_symbol_scale_ratio_range, rng
+			)
+			if rng.random() < config.schedule_motif_symbol_negative_scale_prob:
+				scale = -scale
+
+			values, distinct_ok, shape_meta = LatentCalendarLayer._sample_distinct_motif_shape(
+				shape_len, shapes, config, rng,
+				shape_method_weights=shape_method_weights,
+				bridge_prob=shape_bridge_prob,
+				method_mode=shape_method_mode,
+				segment_method_weights=shape_segment_method_weights,
+				symbol_scale=float(scale),
+			)
+			if not distinct_ok:
+				all_distinct = False
+
+			offset = rng.uniform(
+				*config.schedule_motif_symbol_offset_ratio_range
+			) * abs(scale)
+
+			shapes.append(MotifShapeSpec(
+				values=values.astype(float).tolist(),
+				scale=float(scale),
+				offset=float(offset),
+				method=str(shape_meta.get("method", "unknown")),
+				bridge=bool(shape_meta.get("bridge", True)),
+				spike_meta=shape_meta.get("spike_meta"),
+			))
+
+		# Optional explicit zero-valued motif symbol for structural zero-state
+		# recurrence.  This is a morphology/phase-grammar feature, not the
+		# removed IntermittencyLayer.  It gives motifs exact support boundaries
+		# while preserving the active symbols as ordinary sampled sub-shapes.
+		zero_prob = float(getattr(config, "schedule_zero_symbol_prob", 0.0))
+		if shapes and zero_prob > 0.0 and rng.random() < zero_prob:
+			min_slots = max(1, int(getattr(config, "schedule_zero_symbol_min_slots", 1)))
+			max_frac = float(np.clip(getattr(config, "schedule_zero_symbol_max_frac", 0.50), 0.0, 1.0))
+			counts_by_symbol = np.bincount(np.asarray(symbols, dtype=int), minlength=len(shapes))
+			eligible = [
+				i for i, c in enumerate(counts_by_symbol.tolist())
+				if int(c) >= min_slots and (float(c) / max(len(symbols), 1)) <= max_frac
+			]
+			if not eligible:
+				eligible = [int(np.argmin(counts_by_symbol))]
+			zero_sym = int(eligible[int(rng.integers(0, len(eligible)))])
+			zero_len = max(2, shape_len)
+			shapes[zero_sym] = MotifShapeSpec(
+				values=np.zeros(zero_len, dtype=float).tolist(),
+				scale=1.0,
+				offset=0.0,
+				method="zero_symbol",
+				bridge=True,
+				spike_meta=[{
+					"kind": "structural_zero_symbol",
+					"symbol": zero_sym,
+					"slot_count": int(counts_by_symbol[zero_sym]),
+					"transition": str(getattr(config, "schedule_zero_transition", "hard")),
+				}],
+			)
+
+		return MotifSlotTemplate(
+			symbols=symbols,
+			shapes=shapes,
+			layout=str(layout),
+			counts=[int(c) for c in counts],
+			distinctness_ok=bool(all_distinct),
+			calendar_archetype=(None if motif_prior is None else motif_prior.get("calendar_archetype")),
+			slot_width=(
+				int(grid_prior["slot_width"]) if grid_prior is not None
+				else (None if motif_prior is None else motif_prior.get("slot_width"))
+			),
+		)
+
+	@staticmethod
+	def _sample_motif_n_slots(
+			period: float,
+			config: "GeneratorConfig",
+			rng: np.random.Generator,
+	) -> int:
+		"""Sample N slots subject to relative slot-width constraints."""
+		lo_cfg, hi_cfg = config.schedule_motif_n_slots_range
+		min_frac = max(float(config.schedule_motif_min_slot_frac_of_period), 1e-6)
+		max_frac = max(float(config.schedule_motif_max_slot_frac_of_period), min_frac)
+
+		lo = max(2, int(lo_cfg), int(np.ceil(1.0 / max_frac)))
+		hi = min(int(hi_cfg), int(np.floor(1.0 / min_frac)))
+
+		if hi < lo:
+			lo = hi = max(2, lo)
+		return _inclusive_int(rng, (lo, hi))
+
+	@staticmethod
+	def _sample_motif_counts(
+			n_slots: int,
+			n_shapes: int,
+			config: "GeneratorConfig",
+			rng: np.random.Generator,
+	) -> List[int]:
+		"""Sample positive symbol counts for a variable-cardinality motif."""
+		n_shapes = int(max(1, min(n_shapes, n_slots)))
+		if n_shapes <= 1:
+			return [int(n_slots)]
+
+		if n_slots <= n_shapes:
+			return [1 for _ in range(n_slots)]
+
+		if n_shapes == 2:
+			if rng.random() < config.schedule_motif_balanced_prob:
+				lo = max(1, int(np.floor(0.30 * n_slots)))
+				hi = min(n_slots - 1, int(np.ceil(0.70 * n_slots)))
+				k = _inclusive_int(rng, (lo, hi))
+				counts = [k, n_slots - k]
+			else:
+				lo_f, hi_f = config.schedule_motif_majority_frac_range
+				frac = rng.uniform(lo_f, hi_f)
+				majority = int(np.clip(round(frac * n_slots), 1, n_slots - 1))
+				counts = [majority, n_slots - majority]
+			if rng.random() < 0.5:
+				counts = counts[::-1]
+			return [int(c) for c in counts]
+
+		# n_shapes >= 3: optional majority symbol, then distribute residual
+		# across the remaining symbols; otherwise use a symmetric Dirichlet.
+		if rng.random() < config.schedule_motif_three_shape_majority_bias_prob:
+			lo_f, hi_f = config.schedule_motif_majority_frac_range
+			majority = int(np.clip(
+				round(rng.uniform(lo_f, hi_f) * n_slots),
+				1,
+				n_slots - (n_shapes - 1),
+			))
+			residual = n_slots - majority
+			probs = rng.dirichlet(np.ones(n_shapes - 1))
+			raw = rng.multinomial(residual - (n_shapes - 1), probs)
+			counts = [majority] + (raw + 1).astype(int).tolist()
+			rng.shuffle(counts)
+			return [int(c) for c in counts]
+
+		alpha = rng.uniform(*config.schedule_motif_three_shape_alpha_range)
+		probs = rng.dirichlet(np.full(n_shapes, max(alpha, 1e-3)))
+		raw = rng.multinomial(n_slots - n_shapes, probs)
+		counts = (raw + 1).astype(int).tolist()
+		return [int(c) for c in counts]
+
+	@staticmethod
+	def _layout_motif_symbols(
+			counts: List[int],
+			layout: str,
+			rng: np.random.Generator,
+	) -> List[int]:
+		"""Arrange symbol counts into a slot assignment with a sampled grammar.
+
+        Delegates to the free function _layout_typed_symbols (item 18).
+        Retained for backward compatibility with any external callers.
+        """
+		return _layout_typed_symbols(counts, layout, rng)
+
+	@staticmethod
+	def _sample_distinct_motif_shape(
+			shape_len: int,
+			existing: List[MotifShapeSpec],
+			config: "GeneratorConfig",
+			rng: np.random.Generator,
+			*,
+			shape_method_weights: Optional[Dict[str, float]] = None,
+			bridge_prob: Optional[float] = None,
+			method_mode: Optional[str] = None,
+			segment_method_weights: Optional[Dict[str, float]] = None,
+			symbol_scale: float = 1.0,
+	) -> Tuple[np.ndarray, bool, dict]:
+		"""Sample a normalized motif sub-shape distinct from existing symbols."""
+		retry = max(1, int(config.schedule_motif_distinct_retry))
+		best = None
+		best_meta: dict = {}
+		best_score = -np.inf
+		for _ in range(retry):
+			values, shape_meta = LatentCalendarLayer._sample_normalized_motif_shape(
+				shape_len, config, rng,
+				shape_method_weights=shape_method_weights,
+				bridge_prob=bridge_prob,
+				method_mode=method_mode,
+				segment_method_weights=segment_method_weights,
+				symbol_scale=symbol_scale,
+			)
+			if not existing:
+				return values, True, shape_meta
+			ok, score = LatentCalendarLayer._motif_shape_is_distinct(
+				values, existing, config
+			)
+			if ok:
+				return values, True, shape_meta
+			if score > best_score:
+				best = values
+				best_meta = shape_meta
+				best_score = score
+		if best is not None:
+			return best, False, best_meta
+		values, shape_meta = LatentCalendarLayer._sample_normalized_motif_shape(
+			shape_len, config, rng,
+			shape_method_weights=shape_method_weights,
+			bridge_prob=bridge_prob,
+			symbol_scale=symbol_scale,
+		)
+		return values, False, shape_meta
+
+	@staticmethod
+	def _sample_normalized_motif_shape(
+			shape_len: int,
+			config: "GeneratorConfig",
+			rng: np.random.Generator,
+			*,
+			shape_method_weights: Optional[Dict[str, float]] = None,
+			bridge_prob: Optional[float] = None,
+			method_mode: Optional[str] = None,
+			segment_method_weights: Optional[Dict[str, float]] = None,
+			symbol_scale: float = 1.0,
+	) -> Tuple[np.ndarray, dict]:
+		K_auto = _auto_K(shape_len)
+		K = int(round(K_auto * rng.uniform(*config.schedule_motif_shape_K_jitter_range)))
+		K = int(np.clip(K, 3, max(3, shape_len)))
+		B = rng.uniform(*config.schedule_motif_shape_B_range)
+		L_base = rng.uniform(*config.schedule_motif_shape_L_base_range)
+		L = _auto_L(L_base, shape_len)
+		method = config.schedule_motif_shape_method
+		if str(method_mode or config.schedule_motif_shape_method_mode) == "mixed":
+			method = "mixed"
+		elif method == "random":
+			method = _weighted_choice(shape_method_weights or config.schedule_motif_shape_method_weights, rng)
+		bridge_p = config.schedule_motif_shape_bridge_prob if bridge_prob is None else bridge_prob
+		bridge = bool(rng.random() < float(bridge_p))
+
+		values = generate_atomic_shape(
+			T=shape_len,
+			K=K,
+			B=B,
+			L=L,
+			bridge=bridge,
+			method=str(method),
+			rng=rng,
+			segment_method_weights=(segment_method_weights or config.schedule_motif_shape_segment_method_weights),
+			jump_prob=float(config.schedule_motif_shape_jump_prob),
+			jump_scale_range=config.schedule_motif_shape_jump_scale_range,
+			jump_bypass_L=bool(config.schedule_motif_shape_jump_bypass_L),
+		).astype(float)
+		values = values - float(np.mean(values))
+		std = float(np.std(values))
+		if std > 1e-8:
+			values = values / std
+
+		spike_meta: List[dict] = []
+		if (float(config.schedule_motif_shape_spike_prob) > 0.0
+				and rng.random() < float(config.schedule_motif_shape_spike_prob)):
+			n_spikes = _inclusive_int(rng, config.schedule_motif_shape_spike_n_range)
+			for _ in range(max(1, int(n_spikes))):
+				magnitude = _sample_kernel_amplitude(
+					rng,
+					use_log=True,
+					log_range=config.schedule_motif_shape_spike_amplitude_log_range,
+					extreme_prob=config.schedule_motif_shape_spike_extreme_prob,
+					extreme_range=config.schedule_motif_shape_spike_extreme_range,
+				)
+				cap = config.schedule_motif_shape_spike_post_scale_cap
+				if cap is not None and abs(symbol_scale) > 1e-12:
+					magnitude = min(float(magnitude), float(cap) / abs(float(symbol_scale)))
+				sign = -1.0 if rng.random() < config.schedule_motif_shape_spike_negative_prob else 1.0
+				amplitude = sign * float(magnitude)
+				width_frac = float(rng.uniform(*config.schedule_motif_shape_spike_width_range))
+				width_steps = int(np.clip(round(width_frac * shape_len), 2, max(2, shape_len)))
+				kernel = str(_weighted_choice(config.schedule_motif_shape_spike_kernel_weights, rng))
+				spike = _render_kernel(kernel, width_steps, amplitude)
+				center = int(rng.integers(0, shape_len))
+				start = center - width_steps // 2
+				for j, val in enumerate(spike):
+					idx = start + j
+					if 0 <= idx < shape_len:
+						values[idx] += float(val)
+				spike_meta.append({
+					"amplitude": float(amplitude),
+					"magnitude": float(magnitude),
+					"effective_amplitude_after_symbol_scale": float(amplitude * symbol_scale),
+					"width_frac": width_frac,
+					"width_steps": int(width_steps),
+					"center": int(center),
+					"kernel": kernel,
+				})
+
+		return values, {
+			"method": str(method),
+			"bridge": bool(bridge),
+			"spike_meta": spike_meta or None,
+		}
+
+	@staticmethod
+	def _motif_shape_is_distinct(
+			values: np.ndarray,
+			existing: List[MotifShapeSpec],
+			config: "GeneratorConfig",
+	) -> Tuple[bool, float]:
+		min_distance = float(config.schedule_motif_min_shape_distance)
+		max_corr = float(config.schedule_motif_max_shape_corr)
+		worst_score = np.inf
+		for spec in existing:
+			other = np.asarray(spec.values, dtype=float)
+			if other.size != values.size:
+				grid_old = np.linspace(0.0, 1.0, other.size)
+				grid_new = np.linspace(0.0, 1.0, values.size)
+				other = np.interp(grid_new, grid_old, other)
+			dist = float(np.sqrt(np.mean((values - other) ** 2)))
+			denom = float(np.std(values) * np.std(other))
+			corr = 0.0 if denom <= 1e-12 else float(np.corrcoef(values, other)[0, 1])
+			score = min(dist / max(min_distance, 1e-12),
+						max_corr / max(abs(corr), 1e-12))
+			worst_score = min(worst_score, score)
+			if dist < min_distance or abs(corr) > max_corr:
+				return False, worst_score
+		return True, worst_score
+
+	@staticmethod
+	def _sample_positive_ratio(
+			lohi: Tuple[float, float],
+			rng: np.random.Generator,
+	) -> float:
+		lo, hi = float(lohi[0]), float(lohi[1])
+		if lo > 0 and hi > lo:
+			return float(np.exp(rng.uniform(np.log(lo), np.log(hi))))
+		return float(rng.uniform(lo, hi))
+
+
+# ============================================================
+# 6. FM MODULE
+# ============================================================
+
+class FMModule:
+	def __call__(
+			self, signal: np.ndarray, T: int, config: GeneratorConfig,
+			rng: np.random.Generator,
+	) -> np.ndarray:
+		if config.fm_L_range is not None:
+			lo, hi = config.fm_L_range
+			L = float(np.exp(rng.uniform(np.log(lo), np.log(hi))))
+		else:
+			L = float(config.fm_L)
+		raw = _causal_bounded_state(T, rng, L)
+		rate = np.maximum(1e-3, 1.0 + float(config.fm_depth) * raw)
+		phase = np.zeros(T, dtype=float)
+		if T > 1:
+			phase[1:] = np.cumsum(rate[:-1])
+		# A causal warp may delay the source clock but never read signal[t+1:].
+		source_phase = np.minimum(phase, np.arange(T, dtype=float))
+		return np.interp(source_phase, np.arange(T, dtype=float), signal)
+
+
+# ============================================================
+# 7. AM MODULE
+# ============================================================
+
+class AMModule:
+	def __call__(
+			self, T: int, config: GeneratorConfig, rng: np.random.Generator
+	) -> np.ndarray:
+		if config.am_L_range is not None:
+			lo, hi = config.am_L_range
+			L = float(np.exp(rng.uniform(np.log(lo), np.log(hi))))
+		else:
+			L = float(config.am_L)
+		raw = _causal_bounded_state(T, rng, L)
+		return config.am_min + (config.am_max - config.am_min) * (raw + 1.0) / 2.0
+
+
+# ============================================================
+# 7b. LAGGED DRIVER MODULE
+# ============================================================
+
+class LaggedDriverModule:
+	"""Explicit latent driver plus delayed structured copies."""
+
+	def __call__(
+			self, signal: np.ndarray, T: int, config: GeneratorConfig,
+			rng: np.random.Generator, metadata: dict = None,
+	) -> np.ndarray:
+		if not (config.lagged_driver_enabled
+				and float(config.lagged_driver_prob) > 0.0
+				and rng.random() < float(config.lagged_driver_prob)):
+			return signal
+
+		driver, driver_meta = self._sample_driver(T, config, rng)
+		direct_w = float(rng.uniform(*config.lagged_driver_direct_weight_range))
+		n_lags = _inclusive_int(rng, config.lagged_driver_n_lags_range)
+		lag_lo, lag_hi = config.lagged_driver_lag_range
+		lag_lo = max(1, int(lag_lo))
+		lag_hi = max(lag_lo, int(lag_hi))
+
+		out = signal + direct_w * driver
+		lags: List[int] = []
+		delayed_weights: List[float] = []
+		for _ in range(max(1, n_lags)):
+			lag = int(_inclusive_int(rng, (lag_lo, min(lag_hi, max(1, T - 1)))))
+			delayed = self._shift_driver(driver, lag, str(config.lagged_driver_padding_mode))
+			w = float(rng.uniform(*config.lagged_driver_delayed_weight_range))
+			out = out + w * delayed
+			lags.append(lag)
+			delayed_weights.append(w)
+
+		if metadata is not None:
+			metadata["lagged_driver"] = {
+				"enabled": True,
+				"driver": driver_meta,
+				"direct_weight": direct_w,
+				"lags": lags,
+				"delayed_weights": delayed_weights,
+			}
+		return out
+
+	@staticmethod
+	def _shift_driver(driver: np.ndarray, lag: int, padding_mode: str) -> np.ndarray:
+		lag = int(max(1, min(lag, len(driver) - 1)))
+		if padding_mode == "zero":
+			pad = np.zeros(lag, dtype=float)
+		else:
+			pad = np.repeat(float(driver[0]), lag)
+		return np.concatenate([pad, driver[:-lag]])
+
+	@staticmethod
+	def _sample_driver(T: int, config: GeneratorConfig, rng: np.random.Generator) -> Tuple[np.ndarray, dict]:
+		source = _weighted_choice(config.lagged_driver_source_weights, rng)
+		C = max(8.0, float(getattr(config, "C", T)))
+		P = float(np.exp(rng.uniform(np.log(16.0), np.log(max(24.0, min(C / 2.0, 192.0))))))
+		t = np.arange(T, dtype=float)
+		phase = (t / max(P, 1.0)) % 1.0
+		if source == "canonical":
+			if rng.random() < float(config.lagged_driver_square_prob):
+				duty = float(rng.uniform(0.15, 0.45))
+				driver = np.where(phase < duty, 1.0, -0.4)
+				shape = "square"
+			else:
+				driver = np.sin(2.0 * np.pi * phase)
+				shape = "sine"
+		elif source == "motif":
+			n_slots = int(_inclusive_int(rng, (3, 8)))
+			levels = rng.uniform(-1.0, 1.0, size=n_slots)
+			idx = np.floor(phase * n_slots).astype(int).clip(0, n_slots - 1)
+			driver = levels[idx]
+			shape = "slot_motif"
+		else:
+			driver = np.sin(2.0 * np.pi * phase)
+			if rng.random() < float(config.lagged_driver_square_prob):
+				P2 = float(np.exp(rng.uniform(np.log(24.0), np.log(max(32.0, min(C / 2.0, 224.0))))))
+				phase2 = (t / max(P2, 1.0)) % 1.0
+				driver = driver + 0.5 * np.where(phase2 < rng.uniform(0.15, 0.35), 1.0, -0.25)
+				shape = "sine_plus_square"
+			else:
+				shape = "sine"
+		# Normalize from the observable context only. The driver prefix therefore
+		# does not change when a caller requests a different future length.
+		ref = driver[:max(1, min(int(C), len(driver)))]
+		ref_mean = float(np.mean(ref))
+		ref_std = float(np.std(ref))
+		if ref_std > 1e-8:
+			driver = (driver - ref_mean) / ref_std
+		return driver.astype(float), {"source": str(source), "period": float(P), "shape": shape}
+
+# ============================================================
+# 8. TREND MODULE (8-type library)
+# ============================================================
+
+class TrendModule:
+	"""
+    Trend library with 10 types:
+      atomic_shape, random_walk, linear, piecewise_linear,
+      step_function, markov_step_states, logistic, exponential,
+      mean_reverting, damped_linear
+    """
+
+	def __call__(
+			self, T: int, config: GeneratorConfig, rng: np.random.Generator,
+			metadata: dict = None,
+	) -> np.ndarray:
+		if config.trend_type == "random":
+			ttype = _weighted_choice(config.trend_type_weights, rng)
+		else:
+			ttype = config.trend_type
+
+		dispatch = {
+			"atomic_shape": self._atomic_shape,
+			"random_walk": self._random_walk,
+			"linear": self._linear,
+			"piecewise_linear": self._piecewise_linear,
+			"step_function": self._step_function,
+			"markov_step_states": self._markov_step_states,
+			"logistic": self._logistic,
+			"exponential": self._exponential,
+			"mean_reverting": self._mean_reverting,
+			"damped_linear": self._damped_linear,
+		}
+		trend = dispatch[ttype](T, config, rng)
+		if metadata is not None:
+			metadata["trend_type"] = ttype
+		return trend
+
+	def _atomic_shape(self, T, cfg, rng):
+		return float(cfg.trend_B) * _causal_bounded_state(T, rng, float(cfg.trend_L))
+
+	def _random_walk(self, T, cfg, rng):
+		drift_base = rng.uniform(*cfg.rw_drift_range)
+		vol = rng.uniform(*cfg.rw_vol_range)
+		geometric = rng.random() < cfg.rw_geometric_prob
+
+		if cfg.rw_drift_atomic_modulation:
+			drift_mod = _causal_bounded_state(T, rng, 0.0001)
+			drift = drift_base * (1.0 + 0.5 * drift_mod)
+		else:
+			drift = np.full(T, drift_base)
+
+		innovations = rng.normal(0, vol, size=T)
+
+		if geometric:
+			log_returns = drift + innovations
+			log_level = np.cumsum(log_returns)
+			log_level = log_level - log_level[0]
+			clip_mag = max(0.0, float(getattr(cfg, "rw_log_clip_magnitude", 8.0)))
+			if clip_mag > 0.0:
+				log_level = np.clip(log_level, -clip_mag, clip_mag)
+			# Start at a random positive level.
+			start_level = rng.uniform(0.5, 5.0)
+			trend = start_level * np.exp(log_level)
+		else:
+			trend = np.cumsum(drift + innovations)
+
+		return trend
+
+	def _linear(self, T, cfg, rng):
+		slope = rng.uniform(*cfg.linear_slope_range)
+		intercept = rng.uniform(*cfg.linear_intercept_range)
+		return intercept + slope * np.arange(T, dtype=float)
+
+	def _piecewise_linear(self, T, cfg, rng):
+		n_seg = _inclusive_int(rng, cfg.pwl_n_segments_range)
+		# Breakpoints.  Optional forecast-overlap placement deliberately puts
+		# one slope break near C:C+H so the extrapolation problem is visible.
+		n_bp = min(n_seg - 1, T - 2)
+		bp_inner: List[int] = []
+		if (n_bp > 0
+				and float(getattr(cfg, "pwl_break_forecast_overlap_prob", 0.0)) > 0.0
+				and rng.random() < float(getattr(cfg, "pwl_break_forecast_overlap_prob", 0.0))):
+			lo_rel, hi_rel = getattr(cfg, "pwl_break_region", (-0.50, 1.00))
+			H = max(1.0, float(getattr(cfg, "H", max(1, int(0.125 * T)))))
+			C = float(getattr(cfg, "C", max(1, int(0.75 * T))))
+			target = int(round(C + float(rng.uniform(float(lo_rel), float(hi_rel))) * H))
+			target = int(np.clip(target, 1, T - 2))
+			bp_inner.append(target)
+		if n_bp > len(bp_inner):
+			available = np.setdiff1d(np.arange(1, T - 1), np.asarray(bp_inner, dtype=int), assume_unique=False)
+			if len(available) > 0:
+				extra = rng.choice(available, size=min(n_bp - len(bp_inner), len(available)), replace=False)
+				bp_inner.extend(int(x) for x in extra)
+		bp = np.sort(np.asarray(bp_inner, dtype=int)) if bp_inner else np.array([], dtype=int)
+		bp = np.concatenate([[0], bp, [T - 1]])
+		n_seg = len(bp) - 1
+
+		trend = np.empty(T)
+		level = rng.uniform(-cfg.trend_B, cfg.trend_B)
+
+		for seg in range(n_seg):
+			t_start, t_end = bp[seg], bp[seg + 1]
+			seg_len = t_end - t_start
+			slope = rng.uniform(*cfg.pwl_slope_range)
+			end_idx = t_end + (1 if seg == n_seg - 1 else 0)
+			end_idx = min(end_idx, T)
+			local_t = np.arange(t_start, end_idx) - t_start
+			trend[t_start:end_idx] = level + slope * local_t
+			if cfg.pwl_continuity:
+				level = level + slope * seg_len
+			else:
+				level = level + slope * seg_len + rng.uniform(-1, 1)
+
+		return trend
+
+
+	def _step_function(self, T, cfg, rng):
+		n_levels = _inclusive_int(rng, cfg.step_n_levels_range)
+		levels = rng.uniform(-cfg.step_level_B, cfg.step_level_B, size=n_levels)
+
+		# Generate dwell times
+		remaining = T
+		dwell_times = []
+		for i in range(n_levels - 1):
+			min_dwell = cfg.step_dwell_time_min
+			max_dwell = max(min_dwell + 1, remaining - (n_levels - 1 - i) * min_dwell)
+			dwell = rng.integers(min_dwell, max_dwell + 1)
+			dwell_times.append(dwell)
+			remaining -= dwell
+		dwell_times.append(max(remaining, 1))
+
+		trend = np.zeros(T)
+		pos = 0
+		for i, (level, dwell) in enumerate(zip(levels, dwell_times)):
+			end = min(pos + dwell, T)
+			trend[pos:end] = level
+			# Smooth transition
+			if i > 0 and pos < T:
+				trans_steps = _inclusive_int(rng, cfg.step_transition_steps_range)
+				trans_steps = min(trans_steps, dwell // 2, pos)
+				if trans_steps > 1:
+					prev_level = levels[i - 1]
+					alpha = np.arange(1, trans_steps + 1) / (trans_steps + 1)
+					end_r = min(pos + trans_steps, T)
+					n_apply = end_r - pos
+					trend[pos:end_r] = (1 - alpha[:n_apply]) * prev_level + alpha[:n_apply] * level
+			pos = end
+
+		return trend
+
+	def _markov_step_states(self, T, cfg, rng):
+		"""Flat Markov-like state levels with abrupt or near-abrupt transitions."""
+		lo, hi = cfg.markov_step_n_states_range
+		n_states = _inclusive_int(rng, (max(2, int(lo)), max(2, int(hi))))
+		if str(cfg.markov_step_state_values_mode) == "fixed_grid":
+			values = np.asarray(cfg.markov_step_fixed_values, dtype=float)
+			if len(values) < n_states:
+				extra = rng.uniform(*cfg.markov_step_state_value_range, size=n_states - len(values))
+				values = np.concatenate([values, extra])
+			values = rng.choice(values, size=n_states, replace=False if len(values) >= n_states else True)
+		else:
+			values = np.sort(rng.uniform(*cfg.markov_step_state_value_range, size=n_states))
+
+		d_lo, d_hi = cfg.markov_step_dwell_range
+		d_lo = max(1, int(d_lo))
+		d_hi = max(d_lo, int(d_hi))
+		tr_lo, tr_hi = cfg.markov_step_transition_steps_range
+		tr_lo = max(0, int(tr_lo))
+		tr_hi = max(tr_lo, int(tr_hi))
+
+		out = np.empty(T, dtype=float)
+		pos = 0
+		state = int(rng.integers(0, n_states))
+		prev_value = float(values[state])
+		while pos < T:
+			dwell = _inclusive_int(rng, (d_lo, d_hi))
+			end = min(T, pos + dwell)
+			value = float(values[state])
+			out[pos:end] = value
+			# Optional short transition ramp at the start of a new segment.
+			if pos > 0 and tr_hi > 0:
+				tr = _inclusive_int(rng, (tr_lo, tr_hi))
+				tr = min(tr, end - pos, pos)
+				if tr > 1:
+					alpha = np.linspace(0.0, 1.0, tr + 2, endpoint=True)[1:-1]
+					out[pos:pos + tr] = (1.0 - alpha) * prev_value + alpha * value
+			prev_value = value
+			pos = end
+			if n_states > 1:
+				if rng.random() < float(cfg.markov_step_revisit_prob):
+					choices = [j for j in range(n_states) if j != state]
+					state = int(rng.choice(choices))
+				else:
+					state = int(rng.integers(0, n_states))
+		return out
+
+	def _logistic(self, T, cfg, rng):
+		K_base = rng.uniform(*cfg.logistic_K_range)
+		rate = rng.uniform(*cfg.logistic_rate_range)
+		mid_frac = rng.uniform(*cfg.logistic_midpoint_frac_range)
+		midpoint = mid_frac * T
+		floor = rng.uniform(*cfg.logistic_floor_range)
+
+		variant = cfg.logistic_variant
+		if variant == "random":
+			variant = "gompertz" if rng.random() < 0.3 else "logistic"
+
+		t = np.arange(T, dtype=float)
+
+		if cfg.logistic_K_drift:
+			K_mod = _causal_bounded_state(T, rng, 0.0002)
+			K = K_base * (1.0 + 0.3 * K_mod)
+		else:
+			K = K_base
+
+		if variant == "gompertz":
+			trend = floor + K * np.exp(-np.exp(-rate * (t - midpoint)))
+		else:
+			exponent = np.clip(-rate * (t - midpoint), -50, 50)
+			trend = floor + K / (1.0 + np.exp(exponent))
+
+		return trend
+
+	def _exponential(self, T, cfg, rng):
+		rate_base = rng.uniform(*cfg.exp_rate_range)
+		amplitude = rng.uniform(*cfg.exp_amplitude_range)
+
+		t = np.arange(T, dtype=float)
+
+		if cfg.exp_rate_modulation:
+			rate_mod = _causal_bounded_state(T, rng, 0.0001)
+			rate = rate_base * (1.0 + 0.3 * rate_mod)
+		else:
+			rate = rate_base
+
+		exponent = np.cumsum(rate)
+		exponent = np.clip(exponent, -np.log(cfg.exp_clip_magnitude), np.log(cfg.exp_clip_magnitude))
+		trend = amplitude * np.exp(exponent)
+
+		return trend
+
+	def _mean_reverting(self, T, cfg, rng):
+		theta = rng.uniform(*cfg.ou_theta_range)
+		mu_base = rng.uniform(-cfg.ou_mu_B, cfg.ou_mu_B)
+		sigma = rng.uniform(*cfg.ou_sigma_range)
+
+		if cfg.ou_mu_drift:
+			mu_mod = _causal_bounded_state(T, rng, 0.001)
+			mu = mu_base + mu_mod
+		else:
+			mu = np.full(T, mu_base)
+
+		noise = sigma * rng.normal(size=T)
+		trend = _ou_process(mu, theta, sigma, noise)
+
+		return trend
+
+	def _damped_linear(self, T, cfg, rng):
+		phi = rng.uniform(*cfg.damped_phi_range)
+		slope = rng.uniform(*cfg.damped_slope_range)
+		intercept = rng.uniform(-cfg.trend_B, cfg.trend_B)
+
+		target = intercept + slope * np.arange(T, dtype=float)
+		noise = cfg.damped_noise_std * rng.normal(size=T)
+		noise[0] = 0.0  # first value is exactly target[0]
+		trend = _damped_linear_process(target, phi, noise)
+
+		return trend
+
+
+# ============================================================
+# 9. IMPULSE-RESPONSE MODULE (NEW)
+# ============================================================
+
+class ImpulseResponseModule:
+	"""
+    Discrete events with sharp onset and gradual decay: marketing lift,
+    news shocks, earthquake aftershocks, demand spikes from promotions.
+    """
+
+	def __call__(
+			self, signal: np.ndarray, T: int, config: GeneratorConfig,
+			rng: np.random.Generator, metadata: dict = None,
+	) -> np.ndarray:
+		"""Apply shocks from a forward hazard, independent of requested T."""
+		rate = float(rng.uniform(*config.impulse_rate_per_1000_range))
+		hazard = float(np.clip(rate / 1000.0, 0.0, 0.95))
+		sig_std = float(np.std(_calibration_view(signal, config))) + 1e-12
+		out = signal.copy()
+		event_times: List[int] = []
+
+		if config.impulse_sign == "positive":
+			sign_fn = lambda: 1.0
+		elif config.impulse_sign == "negative":
+			sign_fn = lambda: -1.0
+		else:
+			sign_fn = lambda: -1.0 if rng.random() < 0.5 else 1.0
+
+		for t_event in range(1, T):
+			if len(event_times) >= int(config.impulse_max):
+				break
+			if rng.random() >= hazard:
+				continue
+
+			amplitude = (
+				float(rng.uniform(*config.impulse_amplitude_range))
+				* sig_std * sign_fn()
+			)
+			rise_steps = _inclusive_int(rng, config.impulse_rise_steps_range)
+			half_life = max(
+				1, _inclusive_int(rng, config.impulse_decay_halflife_range)
+			)
+			dtype = config.impulse_decay_type
+			if dtype == "random":
+				dtype = rng.choice(["exponential", "power_law", "atomic_shape"])
+
+			decay_len = min(int(half_life * 5), T - t_event)
+			if decay_len < 1:
+				continue
+			kernel_len = rise_steps + decay_len
+			kernel = np.zeros(kernel_len)
+			if rise_steps > 0:
+				n_rise = min(rise_steps, kernel_len)
+				kernel[:n_rise] = (
+					amplitude * np.arange(1, n_rise + 1) / (rise_steps + 1)
+				)
+
+			t_decay = np.arange(decay_len, dtype=float)
+			if dtype == "exponential":
+				tau = half_life / np.log(2)
+				decay = amplitude * np.exp(-t_decay / max(tau, 1))
+			elif dtype == "power_law":
+				alpha = np.log(2) / np.log(max(half_life, 2))
+				decay = amplitude / (1.0 + t_decay) ** alpha
+			else:
+				decay = generate_atomic_shape(
+					T=decay_len, K=min(5, decay_len), B=abs(amplitude),
+					L=abs(amplitude) / max(decay_len * 0.1, 1),
+					bridge=False, start_val=amplitude, end_val=0.0,
+					method="pchip", rng=rng,
+				)
+
+			kernel[rise_steps:rise_steps + decay_len] = decay
+			k_len = min(kernel_len, T - t_event)
+			out[t_event:t_event + k_len] += kernel[:k_len]
+			event_times.append(int(t_event))
+
+			if (
+					len(event_times) < int(config.impulse_max)
+					and rng.random() < config.impulse_cluster_prob):
+				child_delay = int(rng.integers(1, 20))
+				child_t = t_event + child_delay
+				if child_t < T:
+					child_amp = amplitude * float(rng.uniform(0.3, 0.7))
+					child_hl = max(2, half_life // 2)
+					child_len = min(int(child_hl * 4), T - child_t)
+					if child_len > 0:
+						tau_c = child_hl / np.log(2)
+						child_decay = child_amp * np.exp(
+							-np.arange(child_len, dtype=float) / max(tau_c, 1)
+						)
+						out[child_t:child_t + child_len] += child_decay
+						event_times.append(int(child_t))
+
+		if metadata is not None:
+			metadata["n_impulse_events"] = len(event_times)
+			metadata["impulse_locations"] = sorted(event_times)
+			metadata["impulse_hazard_per_step"] = hazard
+		return out
+
+# ============================================================
+# 10. CHANGEPOINT / REGIME SHIFT MODULE
+# ============================================================
+
+class ChangepointModule:
+	"""
+    Structural breaks with type taxonomy: level, slope, variance, seasonal, combined.
+    Lambda scales with T. Gaussian kernel for local mean estimation.
+    """
+
+	def __call__(
+			self, signal: np.ndarray, T: int, config: GeneratorConfig,
+			rng: np.random.Generator, metadata: dict = None,
+	) -> Tuple[np.ndarray, np.ndarray]:
+		"""Sample regime changes from a forward hazard, never from total T."""
+		hazard = float(np.clip(
+			float(config.changepoint_rate_per_1000) / 1000.0, 0.0, 0.95
+		))
+		if config.changepoint_max is None:
+			cap = int(config.changepoint_absolute_safety)
+		else:
+			cap = max(0, int(config.changepoint_max))
+
+		out = signal.copy()
+		noise_var_mult = np.ones(T)
+		cp_locs: List[int] = []
+		cp_types: List[str] = []
+
+		for cp_loc in range(1, T):
+			if len(cp_locs) >= cap:
+				break
+			if rng.random() >= hazard:
+				continue
+			cp_type = str(_weighted_choice(config.changepoint_type_weights, rng))
+			cp_locs.append(int(cp_loc))
+			cp_types.append(cp_type)
+			trans_steps = _inclusive_int(
+				rng, config.changepoint_transition_steps_range
+			)
+			transition = self._sigmoid_transition(T, cp_loc, trans_steps)
+
+			if cp_type in ("level", "combined"):
+				shift = rng.uniform(
+					-config.changepoint_level_shift_B,
+					config.changepoint_level_shift_B,
+				)
+				out += shift * transition
+
+			if cp_type in ("slope", "combined"):
+				slope_change = rng.uniform(
+					-config.changepoint_slope_change_B,
+					config.changepoint_slope_change_B,
+				)
+				t_idx = np.arange(T, dtype=float) - cp_loc
+				out += np.maximum(t_idx, 0.0) * slope_change * transition
+
+			if cp_type in ("variance", "combined"):
+				var_factor = rng.uniform(*config.changepoint_noise_var_range)
+				noise_var_mult *= 1.0 + (var_factor - 1.0) * transition
+
+			if cp_type in ("seasonal", "combined"):
+				amp_factor = rng.uniform(*config.changepoint_seasonal_amp_range)
+				local_mean = self._causal_smooth(out, window=50)
+				osc = out - local_mean
+				out = local_mean + osc * (
+					1.0 + (amp_factor - 1.0) * transition
+				)
+
+		if metadata is not None:
+			metadata["n_changepoints"] = len(cp_locs)
+			metadata["changepoint_locations"] = cp_locs
+			metadata["changepoint_types"] = cp_types
+			metadata["changepoint_hazard_per_step"] = hazard
+		return out, noise_var_mult
+	@staticmethod
+	def _sigmoid_transition(T: int, cp_loc: int, width: int) -> np.ndarray:
+		t = np.arange(T, dtype=float)
+		if width <= 1:
+			return (t >= cp_loc).astype(float)
+		rel = np.maximum(t - float(cp_loc), 0.0)
+		transition = 1.0 - np.exp(-6.0 * rel / max(float(width), 1.0))
+		transition[t < cp_loc] = 0.0
+		return transition
+
+	@staticmethod
+	def _causal_smooth(signal: np.ndarray, window: int) -> np.ndarray:
+		if window < 2 or len(signal) < 2:
+			return signal.copy()
+		alpha = 2.0 / (float(window) + 1.0)
+		out = np.empty_like(signal, dtype=float)
+		out[0] = float(signal[0])
+		for t in range(1, len(signal)):
+			out[t] = alpha * float(signal[t]) + (1.0 - alpha) * out[t - 1]
+		return out
+
+
+# ============================================================
+# 11. AR / GARCH RESIDUALS MODULE
+# ============================================================
+
+class ARResidualModule:
+	"""
+    ARMA(p,q) residuals with optional SAR terms and GARCH/GJR-GARCH
+    volatility dynamics. Uses scipy.signal.lfilter for the ARMA filter.
+    """
+
+	def __call__(
+			self, T: int, signal_std: float, config: GeneratorConfig,
+			rng: np.random.Generator, metadata: dict = None,
+			dominant_period: int = None,
+	) -> np.ndarray:
+		p = rng.integers(config.ar_order_range[0], config.ar_order_range[1] + 1)
+		q = rng.integers(config.ar_ma_order_range[0], config.ar_ma_order_range[1] + 1)
+
+		ar_coeffs = self._sample_stationary_ar(p, rng)
+		ma_coeffs = rng.uniform(-0.8, 0.8, size=q) if q > 0 else np.array([])
+
+		base_std = max(signal_std, float(config.ar_innovation_std_floor)) * config.ar_variance_scale
+
+		# Choose volatility model
+		if config.ar_vol_model == "random":
+			vol_model = _weighted_choice(config.ar_vol_model_weights, rng)
+		else:
+			vol_model = config.ar_vol_model
+
+		# Generate innovations with volatility dynamics
+		if vol_model == "garch" or vol_model == "gjr_garch":
+			innovations = self._garch_innovations(T, base_std, config, rng, gjr=(vol_model == "gjr_garch"))
+		elif vol_model == "atomic_shape":
+			hetero_env = _causal_bounded_state(T, rng, 0.005)
+			hetero_env = 0.3 + 1.7 * (hetero_env + 1.0) / 2.0
+			innovations = rng.normal(0, 1, size=T) * base_std * hetero_env
+		else:  # constant
+			innovations = rng.normal(0, 1, size=T) * base_std
+
+		# ARMA filter via lfilter
+		# Transfer function: H(z) = (1 + θ₁z⁻¹ + ... + θ_q z⁻ᵠ) / (1 - φ₁z⁻¹ - ... - φ_p z⁻ᵖ)
+		ma_poly = np.concatenate([[1.0], ma_coeffs]) if q > 0 else np.array([1.0])
+		ar_poly = np.concatenate([[1.0], -ar_coeffs])
+		residuals = lfilter(ma_poly, ar_poly, innovations)
+
+		# Optional seasonal AR term
+		if (config.ar_seasonal_enabled and dominant_period is not None
+				and dominant_period > 1 and rng.random() < config.ar_seasonal_prob):
+			P = int(dominant_period)
+			sar_coeff = rng.uniform(*config.ar_seasonal_coeff_range)
+			residuals = _sar_vectorised(residuals, P, sar_coeff)
+
+		if metadata is not None:
+			metadata["ar_order"] = int(p)
+			metadata["ma_order"] = int(q)
+			metadata["ar_vol_model"] = vol_model
+
+		return residuals
+
+	def _garch_innovations(
+			self, T: int, base_std: float, config: GeneratorConfig,
+			rng: np.random.Generator, gjr: bool = False,
+	) -> np.ndarray:
+		omega = rng.uniform(*config.garch_omega_range) * base_std ** 2
+		alpha = rng.uniform(*config.garch_alpha_range)
+		beta_max = min(config.garch_beta_range[1], 0.999 - alpha)
+		beta_min = min(config.garch_beta_range[0], beta_max)
+		beta = rng.uniform(beta_min, beta_max)
+
+		gamma = 0.0
+		if gjr:
+			gamma_max = min(config.gjr_gamma_range[1], 2.0 * (0.999 - alpha - beta))
+			gamma_min = min(config.gjr_gamma_range[0], gamma_max)
+			gamma = rng.uniform(gamma_min, max(gamma_min, gamma_max))
+
+		z = rng.normal(0, 1, size=T)
+		unconditional_var = omega / max(1.0 - alpha - beta - 0.5 * gamma, 0.01)
+		eps = _garch_loop(z, omega, alpha, beta, gamma, unconditional_var, gjr)
+		return eps
+
+	@staticmethod
+	def _sample_stationary_ar(p: int, rng: np.random.Generator) -> np.ndarray:
+		if p == 0:
+			return np.array([])
+		pacf = rng.uniform(-0.95, 0.95, size=p)
+		ar = np.zeros(p)
+		ar[0] = pacf[0]
+		for k in range(1, p):
+			ar_prev = ar[:k].copy()
+			ar[k] = pacf[k]
+			for j in range(k):
+				ar[j] = ar_prev[j] - pacf[k] * ar_prev[k - 1 - j]
+		return ar
+
+
+# ============================================================
+# 12. LONG-RANGE DEPENDENCE MODULE
+# ============================================================
+
+class LongRangeDependenceModule:
+	"""
+    Fractional Gaussian Noise (fGn) or ARFIMA.
+    Full Hurst range (0.05, 0.98) including anti-persistent.
+    Can target level, volatility, or both.
+    """
+
+	def __call__(
+			self, T: int, signal_std: float, config: GeneratorConfig,
+			rng: np.random.Generator, metadata: dict = None,
+	) -> Tuple[np.ndarray, Optional[np.ndarray]]:
+		"""
+        Returns
+        -------
+        level_component : np.ndarray of shape (T,) — additive to signal
+        vol_component   : np.ndarray of shape (T,) or None — multiplicative to noise variance
+        """
+		H = rng.uniform(*config.lrd_hurst_range)
+
+		# Choose mode
+		if config.lrd_mode == "random":
+			mode = "additive_fgn" if rng.random() < 0.6 else "arfima"
+		else:
+			mode = config.lrd_mode
+
+		# Choose target
+		if config.lrd_target == "random":
+			target = _weighted_choice(config.lrd_target_weights, rng)
+		else:
+			target = config.lrd_target
+
+		if mode == "arfima":
+			d = rng.uniform(*config.arfima_d_range)
+			memory_process = self._generate_arfima(
+				T, d, rng, truncation=config.arfima_truncation
+			)
+		else:
+			# A finite causal fractional filter approximates fGn while preserving
+			# prefix invariance. FFT/circulant embedding changes the whole prefix
+			# when T changes and is therefore unsuitable for context->horizon data.
+			d = float(np.clip(H - 0.5, -0.45, 0.48))
+			memory_process = self._generate_fgn(
+				T, H, rng, truncation=config.arfima_truncation
+			)
+
+		# Only context statistics calibrate a process that affects the context.
+		z = _calibration_standardize(memory_process, config)
+		amp = max(0.0, float(config.lrd_amplitude_scale))
+		level_scale = max(
+			float(signal_std), float(config.lrd_signal_std_floor)
+		) * amp
+
+		level_component = np.zeros(T)
+		vol_component = None
+
+		if target == "level":
+			level_component = z * level_scale
+		elif target == "volatility":
+			vol_component = np.exp(0.5 * amp * z)
+		elif target == "both":
+			level_component = z * level_scale * 0.7
+			vol_component = np.exp(0.5 * (0.3 * amp) * z)
+
+		if metadata is not None:
+			metadata["hurst_exponent"] = float(H)
+			metadata["lrd_target"] = target
+			metadata["lrd_mode"] = mode
+			metadata["lrd_amplitude_scale"] = amp
+			if mode == "arfima":
+				metadata["arfima_d"] = float(d)
+
+		return level_component, vol_component
+
+	@staticmethod
+	def _generate_fgn(
+			T: int, H: float, rng: np.random.Generator, truncation: int = 100,
+	) -> np.ndarray:
+		"""Causal finite-memory approximation to fractional Gaussian noise."""
+		d = float(np.clip(float(H) - 0.5, -0.45, 0.48))
+		n_coeff = min(max(2, int(truncation)), T)
+		coeffs = _arfima_coeffs(d, n_coeff)
+		eps = rng.normal(0.0, 1.0, size=T)
+		return np.convolve(eps, coeffs, mode="full")[:T]
+
+	@staticmethod
+	def _generate_arfima(T: int, d: float, rng: np.random.Generator,
+						 truncation: int = 100) -> np.ndarray:
+		"""Generate ARFIMA(0,d,0) via truncated fractional integration."""
+		n_coeff = min(truncation, T)
+		pi_coeffs = _arfima_coeffs(d, n_coeff)
+
+		# Generate white noise and apply fractional filter
+		eps = rng.normal(0, 1, size=T)
+		# Convolve (causal filter)
+		result = np.convolve(eps, pi_coeffs[:T], mode="full")[:T]
+		return result
+
+
+# ============================================================
+# 13. INTERMITTENCY MODULE
+# ============================================================
+
+class IntermittencyModule:
+	"""
+    Transforms latent signal into different data regimes.
+    Modes: sparse, counts, HMM (semi-Markov, per-state dynamics),
+    ZIP, ZINB, Hawkes, Croston, self-correcting.
+    """
+
+	def __call__(
+			self, signal: np.ndarray, T: int, config: GeneratorConfig,
+			rng: np.random.Generator, metadata: dict = None,
+	) -> np.ndarray:
+		if config.intermittency_mode == "random":
+			mode = IntermittencyMode(_weighted_choice(
+				config.intermittency_mode_weights, rng
+			))
+		else:
+			mode = IntermittencyMode(config.intermittency_mode)
+
+		if metadata is not None:
+			metadata["intermittency_mode"] = mode.value
+
+		if mode == IntermittencyMode.NONE:
+			return signal
+
+		if mode == IntermittencyMode.SPARSE_CONTINUOUS:
+			return self._sparse_continuous(signal, T, config, rng, metadata=metadata)
+
+		dispatch = {
+			IntermittencyMode.DISCRETE_COUNTS: self._discrete_counts,
+			IntermittencyMode.HMM_MULTISTATE: self._hmm_multistate,
+			IntermittencyMode.ZIP: self._zip,
+			IntermittencyMode.ZINB: self._zinb,
+			IntermittencyMode.HAWKES_CONTINUOUS: self._hawkes_continuous,
+			IntermittencyMode.CROSTON: self._croston,
+			IntermittencyMode.SELF_CORRECTING: self._self_correcting,
+		}
+		return dispatch[mode](signal, T, config, rng, metadata=metadata)
+
+	def _periodic_intensity_gate(
+			self,
+			T: int,
+			cfg: GeneratorConfig,
+			rng: np.random.Generator,
+			metadata: dict = None,
+			*,
+			kind: str = "count_intensity",
+	) -> Tuple[Optional[np.ndarray], Optional[np.ndarray], Optional[dict]]:
+		"""Optionally sample an intermittency gate for count/intensity branches.
+
+		Returns ``(soft_gate, exact_off_mask, meta)``. The soft gate can multiply
+		an intensity/rate. When the exact-zero branch fires, the off mask should
+		also zero out simulated values so off-phases are truly zero rather than a
+		low nonzero rate.
+		"""
+		if not bool(getattr(cfg, "intermittency_periodic_gate_applies_to_counts", True)):
+			return None, None, None
+		prob = float(getattr(cfg, "intermittency_periodic_gate_prob", 0.0))
+		if prob <= 0.0 or rng.random() >= prob:
+			return None, None, None
+		gate, meta = _sample_periodic_gate(
+			T, rng,
+			getattr(cfg, "intermittency_periodic_duty_mode_weights"),
+			getattr(cfg, "intermittency_periodic_duty_ranges"),
+			getattr(cfg, "intermittency_periodic_edge_softness_range"),
+			period_range=getattr(cfg, "intermittency_periodic_period_range", (8, 512)),
+			context_length=getattr(cfg, "C", T),
+			period_mode=getattr(cfg, "intermittency_periodic_period_mode", "context_visible_cycles"),
+			visible_cycle_mode_weights=getattr(cfg, "intermittency_periodic_visible_cycle_mode_weights", None),
+			visible_cycle_ranges=getattr(cfg, "intermittency_periodic_visible_cycle_ranges", None),
+			visible_cycle_sampling=getattr(cfg, "intermittency_periodic_visible_cycle_sampling", "log_uniform"),
+			min_period=getattr(cfg, "interm
