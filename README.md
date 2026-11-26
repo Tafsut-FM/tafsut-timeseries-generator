@@ -154,3 +154,14 @@ core comes from Tafsut development commit
 `5ec8abc4ef37d89dae383b6652461eddb8bb3c6a`, with a weighted-choice cache fix
 that preserves categorical order across workers. The quick start uses smaller
 window geometry and a separate seed from the report's validation bank.
+
+### Clean-checkout verification
+
+On 2026-11-26, the Windows x64 quick start passed on CPython 3.14.0 with
+pip 25.2, setuptools 80.9.0, NumPy 2.3.5, and SciPy 1.16.3. With seed `42`
+and generation ID `0`, all 24 components contributed rows and all 311,296
+values were finite. The array file was 1,245,312 bytes with SHA-256
+`4a31deb4979f389ebe57b101383e8ba5f8a516e87b262d4da329ce45f1b85846`.
+
+Run `python -m unittest discover -s tests -v` in the installed environment to
+check the output contract, worker-count reproducibility, and online buffer lifecycle.
