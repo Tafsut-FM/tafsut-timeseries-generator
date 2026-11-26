@@ -6575,4 +6575,2403 @@ class IntermittencyModule:
 			visible_cycle_mode_weights=getattr(cfg, "intermittency_periodic_visible_cycle_mode_weights", None),
 			visible_cycle_ranges=getattr(cfg, "intermittency_periodic_visible_cycle_ranges", None),
 			visible_cycle_sampling=getattr(cfg, "intermittency_periodic_visible_cycle_sampling", "log_uniform"),
-			min_period=getattr(cfg, "interm
+			min_period=getattr(cfg, "intermittency_periodic_min_period", 8),
+			max_period_frac_of_context=getattr(cfg, "intermittency_periodic_max_period_frac_of_context", 0.95),
+		)
+		exact_zero = bool(rng.random() < float(getattr(cfg, "intermittency_periodic_exact_zero_prob", 0.0)))
+		off_mask = (gate <= 0.5) if exact_zero else None
+		meta.update({
+			"kind": "intermittency_count_intensity",
+			"target": str(kind),
+			"exact_zero_off_state": exact_zero,
+		})
+		if metadata is not None:
+			metadata.setdefault("intermittency_periodic_intensity_gates", []).append(meta)
+		return gate, off_mask, meta
+
+	def _sparse_continuous(self, signal, T, cfg, rng, metadata: dict = None):
+		on_frac = rng.uniform(*cfg.sparse_on_fraction_range)
+
+		if cfg.sparse_gate_mode == "random":
+			if (float(getattr(cfg, "intermittency_periodic_gate_prob", 0.0)) > 0.0
+					and rng.random() < float(getattr(cfg, "intermittency_periodic_gate_prob", 0.0))):
+				gate_mode = "periodic"
+			else:
+				gate_mode = "semi_markov" if rng.random() < 0.4 else "atomic_shape"
+		else:
+			gate_mode = cfg.sparse_gate_mode
+
+		gate_meta = {"mode": str(gate_mode), "on_fraction_sampled": float(on_frac)}
+		if gate_mode == "semi_markov":
+			gate = self._semi_markov_gate(T, on_frac, cfg, rng)
+		elif gate_mode == "periodic":
+			gate, pg_meta = _sample_periodic_gate(
+				T, rng,
+				getattr(cfg, "intermittency_periodic_duty_mode_weights"),
+				getattr(cfg, "intermittency_periodic_duty_ranges"),
+				getattr(cfg, "intermittency_periodic_edge_softness_range"),
+				period_range=getattr(cfg, "intermittency_periodic_period_range", (8, 512)),
+				requested_duty=on_frac,
+				context_length=getattr(cfg, "C", T),
+				period_mode=getattr(cfg, "intermittency_periodic_period_mode", "context_visible_cycles"),
+				visible_cycle_mode_weights=getattr(cfg, "intermittency_periodic_visible_cycle_mode_weights", None),
+				visible_cycle_ranges=getattr(cfg, "intermittency_periodic_visible_cycle_ranges", None),
+				visible_cycle_sampling=getattr(cfg, "intermittency_periodic_visible_cycle_sampling", "log_uniform"),
+				min_period=getattr(cfg, "intermittency_periodic_min_period", 8),
+				max_period_frac_of_context=getattr(cfg, "intermittency_periodic_max_period_frac_of_context", 0.95),
+			)
+			pg_meta["kind"] = "intermittency"
+			gate_meta.update(pg_meta)
+		else:
+			gate_raw = _causal_bounded_state(T, rng, 0.02)
+			gate_01 = (gate_raw + 1.0) / 2.0
+			threshold = np.quantile(_calibration_view(gate_01, cfg), 1.0 - on_frac)
+			steepness = rng.uniform(10, 30)
+			gate = _stable_sigmoid(steepness * (gate_01 - threshold))
+			gate_meta.update({
+				"threshold": float(threshold),
+				"edge_softness": float(steepness),
+				"gate_mean": float(np.mean(gate)),
+			})
+
+		if metadata is not None:
+			metadata["intermittency_gate"] = gate_meta
+		noise_floor = rng.normal(0, cfg.sparse_zero_noise_std, size=T)
+		return gate * signal + (1.0 - gate) * noise_floor
+
+	def _semi_markov_gate(self, T, on_frac, cfg, rng):
+		"""Generate on/off gate with Gamma-distributed durations."""
+		gate = np.zeros(T)
+		# Mean durations from on_frac
+		C_ref = max(1, int(getattr(cfg, "C", T)))
+		mean_on = max(5, C_ref * on_frac / 10)
+		mean_off = max(5, C_ref * (1 - on_frac) / 10)
+
+		t = 0
+		state = rng.random() < on_frac  # start on or off
+		while t < T:
+			if state:
+				dur = max(1, int(rng.gamma(cfg.sparse_on_duration_shape,
+										   mean_on / cfg.sparse_on_duration_shape)))
+				gate[t:min(t + dur, T)] = 1.0
+			else:
+				dur = max(1, int(rng.gamma(cfg.sparse_off_duration_shape,
+										   mean_off / cfg.sparse_off_duration_shape)))
+			t += dur
+			state = not state
+
+		# Smooth edges
+		kernel_size = max(3, C_ref // 200)
+		if kernel_size > 1:
+			kernel = np.ones(kernel_size) / kernel_size
+			gate = np.convolve(gate, kernel, mode="full")[:T]
+			gate = np.clip(gate, 0, 1)
+		return gate
+
+	def _discrete_counts(self, signal, T, cfg, rng, metadata: dict = None):
+		sig_norm = _calibration_standardize(signal, cfg)
+		sig_norm = np.clip(sig_norm, -3, 3)
+		rate_scale = rng.uniform(*cfg.count_rate_scale_range)
+		rate = rate_scale * np.exp(sig_norm)
+		gate, off_mask, _gate_meta = self._periodic_intensity_gate(
+			T, cfg, rng, metadata=metadata, kind="discrete_counts_rate",
+		)
+		if gate is not None:
+			rate = rate * gate
+		if off_mask is not None:
+			rate = rate.copy()
+			rate[off_mask] = 0.0
+
+		family = cfg.count_family
+		if family == "random":
+			family = "negbin" if rng.random() < 0.4 else "poisson"
+
+		if family == "negbin":
+			r = rng.uniform(*cfg.count_negbin_r_range)
+			p = r / (r + rate)
+			p = np.clip(p, 1e-6, 1 - 1e-6)
+			counts = rng.negative_binomial(r, p).astype(float)
+		else:
+			counts = rng.poisson(np.clip(rate, 0, 1e6)).astype(float)
+		if off_mask is not None:
+			counts[off_mask] = 0.0
+		return counts
+
+	def _hmm_multistate(self, signal, T, cfg, rng, metadata: dict = None):
+		K = _inclusive_int(rng, cfg.hmm_n_states_range)
+		use_semi_markov = (cfg.hmm_semi_markov_enabled
+						   and rng.random() < cfg.hmm_semi_markov_prob)
+
+		# Per-state parameters
+		state_amp_mult = rng.uniform(0.3, 2.0, size=K)
+		state_noise_mult = rng.uniform(0.3, 3.0, size=K)
+		state_ar1_coeff = rng.uniform(-0.3, 0.9, size=K) if cfg.hmm_per_state_dynamics else np.zeros(K)
+		state_level_offset = rng.uniform(-2, 2, size=K)
+
+		# Transition matrix
+		self_prob = rng.uniform(*cfg.hmm_state_persistence_range)
+		trans_mat = np.full((K, K), (1 - self_prob) / max(K - 1, 1))
+		np.fill_diagonal(trans_mat, self_prob)
+
+		# State sequence
+		if use_semi_markov:
+			state_seq = self._semi_markov_states(T, K, trans_mat, cfg, rng)
+		else:
+			state_seq = np.zeros(T, dtype=int)
+			state_seq[0] = rng.integers(0, K)
+			for t in range(1, T):
+				state_seq[t] = rng.choice(K, p=trans_mat[state_seq[t - 1]])
+
+		# Build output — vectorised over time
+		base = signal * state_amp_mult[state_seq] + state_level_offset[state_seq]
+		out = base.copy()
+		if cfg.hmm_per_state_dynamics:
+			# AR(1) per-state dynamics require a sequential pass
+			for t in range(1, T):
+				s = state_seq[t]
+				ar_contrib = state_ar1_coeff[s] * (out[t - 1] - state_level_offset[s])
+				out[t] = base[t] + ar_contrib * 0.3 + rng.normal(0, 0.1 * state_noise_mult[s])
+		else:
+			noise = rng.normal(0, 1, size=T) * 0.1 * state_noise_mult[state_seq]
+			out += noise
+
+		# Smooth transitions — vectorised detection, short ramp per changepoint
+		blend_w = max(3, T // 100)
+		change_points = np.where(state_seq[1:] != state_seq[:-1])[0] + 1
+		for t in change_points:
+			ramp_len = min(blend_w, T - t)
+			old_s = state_seq[t - 1]
+			new_s = state_seq[t]
+			alpha = np.arange(1, ramp_len + 1) / (ramp_len + 1)
+			end = t + ramp_len
+			old_val = signal[t:end] * state_amp_mult[old_s] + state_level_offset[old_s]
+			new_val = signal[t:end] * state_amp_mult[new_s] + state_level_offset[new_s]
+			out[t:end] = (1 - alpha) * old_val + alpha * new_val
+		return out
+
+	def _semi_markov_states(self, T, K, trans_mat, cfg, rng):
+		"""Generate state sequence with Gamma-distributed durations."""
+		state_seq = np.zeros(T, dtype=int)
+		t = 0
+		current_state = rng.integers(0, K)
+		while t < T:
+			# Duration from Gamma (shape=2 gives peaked distribution)
+			mean_dur = 1.0 / (1.0 - trans_mat[current_state, current_state] + 1e-6)
+			dur = max(1, int(rng.gamma(2.0, mean_dur / 2.0)))
+			state_seq[t:min(t + dur, T)] = current_state
+			t += dur
+			# Transition to next state
+			off_diag = trans_mat[current_state].copy()
+			off_diag[current_state] = 0
+			s = off_diag.sum()
+			if s > 0:
+				off_diag /= s
+				current_state = rng.choice(K, p=off_diag)
+			else:
+				current_state = rng.integers(0, K)
+		return state_seq
+
+	def _zip(self, signal, T, cfg, rng, metadata: dict = None):
+		sig_norm = _calibration_standardize(signal, cfg)
+		sig_norm = np.clip(sig_norm, -3, 3)
+		rate_scale = rng.uniform(*cfg.count_rate_scale_range)
+		rate = rate_scale * np.exp(sig_norm)
+		gate, off_mask, _gate_meta = self._periodic_intensity_gate(
+			T, cfg, rng, metadata=metadata, kind="zip_rate",
+		)
+		if gate is not None:
+			rate = rate * gate
+		if off_mask is not None:
+			rate = rate.copy()
+			rate[off_mask] = 0.0
+		counts = rng.poisson(np.clip(rate, 0, 1e6)).astype(float)
+
+		inflate_raw = _causal_bounded_state(T, rng, cfg.zi_inflate_L)
+		zi_lo, zi_hi = cfg.zi_zero_inflate_range
+		pi_t = zi_lo + (zi_hi - zi_lo) * (inflate_raw + 1.0) / 2.0
+		zero_mask = rng.random(T) < pi_t
+		counts[zero_mask] = 0.0
+		if off_mask is not None:
+			counts[off_mask] = 0.0
+		return counts
+
+	def _zinb(self, signal, T, cfg, rng, metadata: dict = None):
+		sig_norm = _calibration_standardize(signal, cfg)
+		sig_norm = np.clip(sig_norm, -3, 3)
+		rate_scale = rng.uniform(*cfg.count_rate_scale_range)
+		rate = rate_scale * np.exp(sig_norm)
+		gate, off_mask, _gate_meta = self._periodic_intensity_gate(
+			T, cfg, rng, metadata=metadata, kind="zinb_rate",
+		)
+		if gate is not None:
+			rate = rate * gate
+		if off_mask is not None:
+			rate = rate.copy()
+			rate[off_mask] = 0.0
+
+		r = rng.uniform(*cfg.zinb_r_range)
+		p = r / (r + rate)
+		p = np.clip(p, 1e-6, 1 - 1e-6)
+		counts = rng.negative_binomial(r, p).astype(float)
+
+		inflate_raw = _causal_bounded_state(T, rng, cfg.zi_inflate_L)
+		zi_lo, zi_hi = cfg.zi_zero_inflate_range
+		pi_t = zi_lo + (zi_hi - zi_lo) * (inflate_raw + 1.0) / 2.0
+		zero_mask = rng.random(T) < pi_t
+		counts[zero_mask] = 0.0
+		if off_mask is not None:
+			counts[off_mask] = 0.0
+		return counts
+
+	def _hawkes_continuous(self, signal, T, cfg, rng, metadata: dict = None):
+		"""Causal discrete-time Hawkes process with exponentially decaying state."""
+		sig_norm = np.clip(_calibration_standardize(signal, cfg), -2, 2)
+		mu_base = float(rng.uniform(*cfg.hawkes_baseline_range))
+		mu_t = mu_base * np.exp(0.5 * sig_norm)
+		gate, off_mask, _gate_meta = self._periodic_intensity_gate(
+			T, cfg, rng, metadata=metadata, kind="hawkes_baseline",
+		)
+		if gate is not None:
+			mu_t = mu_t * gate
+		if off_mask is not None:
+			mu_t = mu_t.copy()
+			mu_t[off_mask] = 0.0
+
+		alpha = float(rng.uniform(*cfg.hawkes_alpha_range))
+		beta = float(rng.uniform(*cfg.hawkes_beta_range))
+		if alpha >= beta:
+			alpha = beta * 0.8
+		decay = float(np.exp(-max(beta, 1e-6)))
+		excitation = 0.0
+		mark_state = 0.0
+		n_events = 0
+		out = np.zeros(T)
+
+		for t in range(T):
+			excitation *= decay
+			mark_state *= decay
+			is_off = bool(off_mask is not None and off_mask[t])
+			intensity = 0.0 if is_off else max(0.0, float(mu_t[t]) + excitation)
+			events_t = int(rng.poisson(min(intensity, 5.0)))
+			if events_t > 0:
+				n_events += events_t
+				excitation += alpha * events_t
+				mark_scale = max(
+					0.05, 1.0 + 0.25 * float(sig_norm[t])
+				)
+				mark_state += float(rng.gamma(
+					shape=max(events_t, 1), scale=mark_scale
+				))
+			out[t] = 0.0 if is_off else mark_state
+
+		if metadata is not None:
+			metadata["hawkes_event_count"] = int(n_events)
+			metadata["hawkes_alpha"] = alpha
+			metadata["hawkes_beta"] = beta
+		return out
+	def _croston(self, signal, T, cfg, rng, metadata: dict = None):
+		"""Croston/SBA intermittent demand: geometric inter-arrivals × gamma sizes."""
+		interval_mean = rng.uniform(*cfg.croston_interval_mean_range)
+		size_shape = rng.uniform(*cfg.croston_size_shape_range)
+		size_scale = rng.uniform(*cfg.croston_size_scale_range)
+
+		# Time-varying interval probability (modulated by signal)
+		if cfg.croston_interval_modulation:
+			sig_norm = _calibration_standardize(signal, cfg)
+			sig_norm = np.clip(sig_norm, -2, 2)
+			p_demand = (1.0 / interval_mean) * np.exp(0.3 * sig_norm)
+			p_demand = np.clip(p_demand, 0.001, 0.95)
+		else:
+			p_demand = np.full(T, 1.0 / interval_mean)
+
+		gate, off_mask, _gate_meta = self._periodic_intensity_gate(
+			T, cfg, rng, metadata=metadata, kind="croston_demand_probability",
+		)
+		if gate is not None:
+			p_demand = p_demand * gate
+		if off_mask is not None:
+			p_demand = p_demand.copy()
+			p_demand[off_mask] = 0.0
+
+		out = np.zeros(T)
+		demand_mask = rng.random(T) < p_demand
+		n_demand = demand_mask.sum()
+		if n_demand > 0:
+			out[demand_mask] = rng.gamma(size_shape, size_scale, size=n_demand)
+		if off_mask is not None:
+			out[off_mask] = 0.0
+		return out
+
+	def _self_correcting(self, signal, T, cfg, rng, metadata: dict = None):
+		"""Self-correcting process: intensity decreases after events."""
+		mu = rng.uniform(*cfg.sc_mu_range)
+		sc_alpha = rng.uniform(*cfg.sc_alpha_range)
+
+		# Baseline modulated by signal
+		sig_norm = _calibration_standardize(signal, cfg)
+		sig_norm = np.clip(sig_norm, -2, 2)
+		gate, off_mask, _gate_meta = self._periodic_intensity_gate(
+			T, cfg, rng, metadata=metadata, kind="self_correcting_intensity",
+		)
+
+		out = np.zeros(T)
+		n_events = 0
+		event_times = []
+
+		for t in range(T):
+			lambda_t = np.exp(mu * t + 0.3 * sig_norm[t] - sc_alpha * n_events)
+			if gate is not None:
+				lambda_t *= float(gate[t])
+			lambda_t = min(lambda_t, 1.0)
+			if off_mask is not None and off_mask[t]:
+				lambda_t = 0.0
+			if rng.random() < lambda_t:
+				n_events += 1
+				event_times.append(t)
+				out[t] = rng.exponential(1.0) + 0.5
+
+		if off_mask is not None:
+			out[off_mask] = 0.0
+		return out
+
+	def _gp_tail_splice(self, s, config, rng):
+		pct = rng.uniform(*config.gp_threshold_percentile_range)
+		xi = rng.uniform(*config.gp_xi_range)
+
+		threshold_hi = np.percentile(s, pct)
+		out = s.copy()
+		# Upper tail
+		mask_hi = s > threshold_hi
+		n_hi = mask_hi.sum()
+		if n_hi > 0:
+			if xi > 1e-6:
+				u = rng.uniform(0, 1, size=n_hi)
+				gp_samples = threshold_hi + (1.0 / xi) * ((1 - u) ** (-xi) - 1)
+			else:
+				gp_samples = threshold_hi + rng.exponential(1.0, size=n_hi)
+			out[mask_hi] = gp_samples
+
+		# Lower tail
+		if rng.random() < config.gp_apply_both_tails_prob:
+			threshold_lo = np.percentile(s, 100 - pct)
+			mask_lo = s < threshold_lo
+			n_lo = mask_lo.sum()
+			if n_lo > 0:
+				if xi > 1e-6:
+					u = rng.uniform(0, 1, size=n_lo)
+					gp_lo = threshold_lo - (1.0 / xi) * ((1 - u) ** (-xi) - 1)
+				else:
+					gp_lo = threshold_lo - rng.exponential(1.0, size=n_lo)
+				out[mask_lo] = gp_lo
+		return out
+
+	def _zero_inflated_continuous(self, s, signal, config, rng):
+		T = len(signal)
+		zero_prob_raw = _causal_bounded_state(T, rng, 0.005)
+		zp_lo, zp_hi = config.zic_zero_prob_range
+		pi_t = zp_lo + (zp_hi - zp_lo) * (zero_prob_raw + 1.0) / 2.0
+		zero_mask = rng.random(T) < pi_t
+
+		# Non-negative warp for positive values
+		positive = np.log1p(np.exp(np.clip(s, -20, 20)))  # softplus
+		out = positive.copy()
+		out[zero_mask] = 0.0
+		return out
+
+	def _rectifier(self, s, signal, config, rng):
+		mode = config.rect_mode
+		if mode == "random":
+			mode = rng.choice(["relu", "abs", "min_max"])
+
+		if mode == "relu":
+			floor = rng.uniform(-1.0, 1.0)
+			return np.maximum(s, floor)
+		elif mode == "abs":
+			level = rng.uniform(-1.0, 1.0)
+			return np.abs(s - level)
+		else:  # min_max
+			s2 = 1.5 * _causal_bounded_state(len(s), rng, 0.05)
+			if rng.random() < 0.5:
+				return np.maximum(s, s2)
+			else:
+				return np.minimum(s, s2)
+
+
+# ============================================================
+# 15. SCALE / OFFSET MODULE
+# ============================================================
+
+class ScaleOffsetModule:
+	"""
+    Semantic-safe affine transform.
+
+    Accepts SignalProperties and restricts the affine for count/non-negative
+    branches so that the `integer_valued` and `non_negative` flags are
+    preserved by construction rather than destroyed and then repaired
+    post-hoc. This eliminates the single largest distribution/label
+    mismatch in the pre-fix generator, where ~85% of count rows ended up
+    as scaled floats with the integer_valued flag cleared downstream.
+    """
+
+	def __call__(
+			self, signal: np.ndarray, config: GeneratorConfig,
+			rng: np.random.Generator, metadata: dict = None,
+			props: "SignalProperties" = None,
+	) -> np.ndarray:
+		if props is None:
+			props = SignalProperties()
+
+		if rng.random() > config.scale_offset_prob:
+			if metadata is not None:
+				metadata["scale"] = 1.0
+				metadata["offset"] = 0.0
+				metadata["scale_offset_regime"] = "skipped"
+			return signal
+
+		# ── Integer-valued branch: identity or integer-preserving affine ──
+		if props.integer_valued:
+			# Keep scale=1 most of the time; allow small integer scale for
+			# "base unit" diversity (e.g. counts reported in units of 10).
+			if rng.random() < 0.90:
+				scale = 1.0
+			else:
+				scale = float(rng.integers(2, 6))  # 2, 3, 4, 5
+			# Never flip sign on non-negative counts.
+			if not props.non_negative and rng.random() < config.negative_scale_prob:
+				scale = -scale
+			# Offset stays zero for non-negative counts; small integer offset
+			# for general integer signals.
+			if props.non_negative or rng.random() < 0.7:
+				offset = 0.0
+			else:
+				offset = float(rng.integers(-10, 11))
+			regime = "integer_safe"
+
+		# ── Non-negative continuous branch: positive scale, non-neg offset ──
+		elif props.non_negative:
+			log_scale = rng.uniform(*config.scale_log_range)
+			scale = 10.0 ** log_scale  # no sign flip — preserves non-negativity
+			if rng.random() < 0.5:
+				offset = 0.0  # preserve zero-floor outright
+			else:
+				sig_std = float(np.std(_calibration_view(signal, config))) + 1e-12
+				offset_log = rng.uniform(*config.offset_log_range)
+				offset = sig_std * 10.0 ** offset_log  # positive offset only
+			regime = "nonneg_safe"
+
+		# ── General branch: original behaviour ──
+		else:
+			log_scale = rng.uniform(*config.scale_log_range)
+			scale = 10.0 ** log_scale
+			if rng.random() < config.negative_scale_prob:
+				scale = -scale
+
+			sig_std = float(np.std(_calibration_view(signal, config))) + 1e-12
+			if config.offset_mode == "relative":
+				offset_log = rng.uniform(*config.offset_log_range)
+				offset = sig_std * 10.0 ** offset_log * rng.choice([-1.0, 1.0])
+			elif config.offset_mode == "absolute":
+				offset = rng.uniform(*config.offset_abs_range)
+			elif config.offset_mode == "zero":
+				offset = 0.0
+			else:  # random
+				if rng.random() < 0.5:
+					offset_log = rng.uniform(*config.offset_log_range)
+					offset = sig_std * 10.0 ** offset_log * rng.choice([-1.0, 1.0])
+				else:
+					offset = rng.uniform(*config.offset_abs_range)
+			regime = "general"
+
+		if metadata is not None:
+			metadata["scale"] = float(scale)
+			metadata["offset"] = float(offset)
+			metadata["scale_offset_regime"] = regime
+
+		return signal * scale + offset
+
+
+# ============================================================
+# 16. OBSERVATION LAYER (23 composable effects in 5 phases)
+# ============================================================
+
+class ObservationModule:
+	"""
+    23 composable sensor/measurement effects in 5 phases:
+    Phase 1: Signal-path (bias drift, gain drift, baseline wander, echo)
+    Phase 2: Noise (families, burst, spikes, transient outliers)
+    Phase 3: Sensor/ADC (clipping, quantization, wrap-around, censoring)
+    Phase 4: Transmission (stuck, dropout, duplicate, jitter, polarity)
+    Phase 5: Post-processing (aggregation, smoothing, rounding, resolution, calibration, permanent shift)
+    """
+
+	def __call__(
+			self, signal: np.ndarray, T: int, config: GeneratorConfig,
+			rng: np.random.Generator, noise_var_mult: np.ndarray = None,
+			lrd_vol_mult: np.ndarray = None, metadata: dict = None,
+			props: SignalProperties = None,
+	) -> np.ndarray:
+		"""
+        Apply observation effects respecting SignalProperties constraints.
+
+        Gating rules:
+          non_negative:
+            - additive effects (noise, bias, wander, spikes) → clamp to 0 after
+            - skip: polarity errors
+            - permanent shift forced multiplicative
+          integer_valued:
+            - skip: gain drift (smooth), lossy smoothing, soft clipping
+            - round to int at the very end
+          bounded:
+            - noise std scaled to ~10% of bound range
+            - skip: wrap-around, permanent shift
+            - clamp to [lo, hi] at end
+          sparse:
+            - skip: lossy smoothing, aggregation (mean)
+            - dropout forced to "zero" or "nan" (not forward-fill)
+            - baseline wander amplitude halved
+          high_dynamic_range:
+            - quantization forced to log mode
+            - skip: hard percentile clipping
+          NaN dropout is applied last in Phase 4 so subsequent effects
+            don't crash on NaN. Phase 5 effects guard against NaN.
+        """
+		profile_name = "legacy"
+		profile_mode = str(getattr(config, "observation_profile_mode", "legacy"))
+		if profile_mode == "random":
+			profile_name = _weighted_choice(config.observation_profile_weights, rng)
+		elif profile_mode == "fixed":
+			profile_name = str(config.observation_profile_fixed)
+		if profile_name != "legacy":
+			row_config = copy(config)
+			for field_name, value in config.observation_profiles[profile_name].items():
+				setattr(row_config, field_name, value)
+			config = row_config
+
+		# Resolve and record the actual family once per row.
+		if config.obs_noise_family == "random":
+			if profile_name == "legacy":
+				config = copy(config)
+			config.obs_noise_family = _weighted_choice(config.obs_noise_family_weights, rng)
+		if metadata is not None:
+			metadata["observation_profile"] = profile_name
+			metadata["observation_noise_family"] = str(config.obs_noise_family)
+
+		if props is None:
+			props = SignalProperties()
+
+		out = signal.copy()
+		active_effects = []
+
+		# ── Phase 1: Signal-path ──
+		if config.obs_bias_drift_enabled and rng.random() < config.obs_bias_drift_prob:
+			out = self._bias_drift(out, T, config, rng)
+			active_effects.append("bias_drift")
+
+		if (config.obs_gain_drift_enabled
+				and not props.integer_valued  # gain drift destroys integers
+				and rng.random() < config.obs_gain_drift_prob):
+			out = self._gain_drift(out, T, config, rng)
+			active_effects.append("gain_drift")
+
+		if config.obs_baseline_wander_enabled and rng.random() < config.obs_baseline_wander_prob:
+			if props.sparse:
+				# Halve wander amplitude for sparse signals
+				saved = config.obs_baseline_wander_B_range
+				lo, hi = saved
+				config.obs_baseline_wander_B_range = (lo * 0.5, hi * 0.5)
+				out = self._baseline_wander(out, T, config, rng)
+				config.obs_baseline_wander_B_range = saved
+			else:
+				out = self._baseline_wander(out, T, config, rng)
+			active_effects.append("baseline_wander")
+
+		if config.obs_echo_enabled and rng.random() < config.obs_echo_prob:
+			out = self._echo(out, T, config, rng)
+			active_effects.append("echo")
+
+		# Clamp after Phase 1 additive effects
+		if props.non_negative:
+			out = np.maximum(out, 0.0)
+
+		# ── Phase 2: Noise ──
+		if props.bounded:
+			# Scale noise to ~10% of bound range to keep most values in bounds
+			bound_range = abs(props.bound_hi - props.bound_lo)
+			saved_snr = config.obs_noise_snr_range
+			# Higher SNR = less noise. Ensure noise std < 10% of range.
+			config.obs_noise_snr_range = (max(saved_snr[0], 15.0), saved_snr[1])
+			out = self._noise(out, T, config, rng, noise_var_mult, lrd_vol_mult)
+			config.obs_noise_snr_range = saved_snr
+		else:
+			out = self._noise(out, T, config, rng, noise_var_mult, lrd_vol_mult)
+		active_effects.append("noise")
+
+		# Clamp after noise for non-negative / bounded
+		if props.non_negative:
+			out = np.maximum(out, 0.0)
+		if props.bounded:
+			out = np.clip(out, props.bound_lo, props.bound_hi)
+
+		if config.obs_burst_noise_enabled and rng.random() < config.obs_burst_noise_prob:
+			out = self._burst_noise(out, T, config, rng)
+			active_effects.append("burst_noise")
+			if props.non_negative:
+				out = np.maximum(out, 0.0)
+
+		if config.obs_spike_enabled and rng.random() < config.obs_spike_prob:
+			if props.non_negative:
+				# Force positive-only spikes
+				saved_bias = config.obs_spike_direction_bias_range
+				config.obs_spike_direction_bias_range = (0.85, 1.0)
+				out = self._spikes(out, T, config, rng)
+				config.obs_spike_direction_bias_range = saved_bias
+			elif props.bounded:
+				# Skip spikes for bounded data — would break bounds
+				pass
+			else:
+				out = self._spikes(out, T, config, rng)
+			active_effects.append("spikes")
+
+		if config.obs_transient_enabled and rng.random() < config.obs_transient_prob:
+			if not props.bounded:  # skip for bounded data
+				out = self._transient_outliers(out, T, config, rng)
+				active_effects.append("transient_outliers")
+				if props.non_negative:
+					out = np.maximum(out, 0.0)
+
+		# ── Phase 3: Sensor/ADC ──
+		if (config.obs_clipping_enabled
+				and not props.high_dynamic_range  # don't clip HDR signals
+				and not props.bounded  # already bounded
+				and rng.random() < config.obs_clipping_prob):
+			if props.integer_valued:
+				# Only hard clipping for integers (soft clipping destroys them)
+				saved_mode = config.obs_clip_mode
+				config.obs_clip_mode = "hard"
+				out = self._clipping(out, T, config, rng)
+				config.obs_clip_mode = saved_mode
+			else:
+				out = self._clipping(out, T, config, rng)
+			active_effects.append("clipping")
+
+		if config.obs_quantization_enabled and rng.random() < config.obs_quantization_prob:
+			if props.integer_valued:
+				pass  # already discrete — skip quantization
+			elif props.high_dynamic_range:
+				# Force log quantization for HDR signals
+				saved_mode = config.obs_quant_mode
+				config.obs_quant_mode = "log"
+				out = self._quantization(out, config, rng)
+				config.obs_quant_mode = saved_mode
+				active_effects.append("quantization")
+			else:
+				out = self._quantization(out, config, rng)
+				active_effects.append("quantization")
+
+		if (config.obs_wrap_enabled
+				and not props.bounded  # wrapping bounded data is nonsensical
+				and not props.non_negative  # wrapping non-negative often produces garbage
+				and rng.random() < config.obs_wrap_prob):
+			out = self._wrap_around(out, config, rng)
+			active_effects.append("wrap_around")
+
+		if config.obs_censoring_enabled and rng.random() < config.obs_censoring_prob:
+			out = self._censoring(out, config, rng)
+			active_effects.append("censoring")
+			if props.non_negative:
+				out = np.maximum(out, 0.0)
+
+		# ── Phase 4: Transmission/storage ──
+		if config.obs_stuck_enabled and rng.random() < config.obs_stuck_prob:
+			if props.non_negative:
+				# Avoid stuck modes that produce negative sentinels
+				saved_weights = config.obs_stuck_mode_weights
+				config.obs_stuck_mode_weights = {
+					"last_value": 0.45, "zero": 0.25, "railed": 0.20, "drift": 0.10,
+					"sentinel": 0.0,  # skip sentinels like -9999
+				}
+				out = self._stuck_sensor(out, T, config, rng)
+				config.obs_stuck_mode_weights = saved_weights
+			else:
+				out = self._stuck_sensor(out, T, config, rng)
+			active_effects.append("stuck")
+
+		# Dropout: determine mode respecting constraints, apply NaN dropout last
+		dropout_requested = (config.obs_dropout_enabled
+							 and rng.random() < config.obs_dropout_prob)
+		if dropout_requested:
+			if props.sparse:
+				# Forward-fill would destroy sparsity structure
+				saved_weights = config.obs_dropout_mode_weights
+				config.obs_dropout_mode_weights = {
+					"zero": 0.40, "nan": 0.60, "forward_fill": 0.0, "interpolated": 0.0,
+				}
+				out = self._dropout(out, T, config, rng)
+				config.obs_dropout_mode_weights = saved_weights
+			else:
+				out = self._dropout(out, T, config, rng)
+			active_effects.append("dropout")
+
+		if config.obs_duplicate_enabled and rng.random() < config.obs_duplicate_prob:
+			out = self._duplicate_values(out, T, config, rng)
+			active_effects.append("duplicate")
+
+		if config.obs_jitter_enabled and rng.random() < config.obs_jitter_prob:
+			out = self._jitter(out, T, config, rng)
+			active_effects.append("jitter")
+
+		if (config.obs_polarity_enabled
+				and not props.non_negative  # flipping sign of positive data is nonsensical
+				and not props.bounded  # flipping bounded data breaks bounds
+				and rng.random() < config.obs_polarity_prob):
+			out = self._polarity_errors(out, T, config, rng)
+			active_effects.append("polarity")
+
+		# ── Phase 5: Post-processing ──
+		# Guard all Phase 5 effects against NaN from dropout
+		if (config.obs_aggregation_enabled
+				and not props.sparse  # aggregation destroys sparsity
+				and not props.integer_valued  # mean aggregation destroys count semantics
+				and rng.random() < config.obs_aggregation_prob):
+			out = self._aggregation(out, T, config, rng)
+			active_effects.append("aggregation")
+
+		if (config.obs_smoothing_enabled
+				and not props.sparse  # smoothing destroys sparsity
+				and not props.integer_valued  # smoothing destroys integers
+				and rng.random() < config.obs_smoothing_prob):
+			out = self._lossy_smoothing(out, T, config, rng)
+			active_effects.append("smoothing")
+
+		if (config.obs_rounding_enabled
+				and not props.integer_valued  # already discrete; human rounding flattens counts
+				and rng.random() < config.obs_rounding_prob):
+			out = self._human_rounding(out, config, rng)
+			active_effects.append("rounding")
+
+		if (config.obs_resolution_change_enabled
+				and not props.integer_valued  # already discrete
+				and rng.random() < config.obs_resolution_change_prob):
+			out = self._resolution_change(out, T, config, rng)
+			active_effects.append("resolution_change")
+
+		if config.obs_calibration_enabled and rng.random() < config.obs_calibration_prob:
+			out = self._calibration_artifacts(out, T, config, rng)
+			active_effects.append("calibration")
+			if props.non_negative:
+				out = np.maximum(out, 0.0)
+
+		if (config.obs_permanent_shift_enabled
+				and not props.bounded  # shift breaks bounds
+				and rng.random() < config.obs_permanent_shift_prob):
+			if props.non_negative:
+				# Force multiplicative shift to preserve non-negativity
+				saved_mode = config.obs_permanent_shift_mode
+				config.obs_permanent_shift_mode = "multiplicative"
+				out = self._permanent_shift(out, T, config, rng)
+				config.obs_permanent_shift_mode = saved_mode
+			else:
+				out = self._permanent_shift(out, T, config, rng)
+			active_effects.append("permanent_shift")
+
+		# ── Final enforcement ──
+		nan_mask = np.isnan(out)
+
+		if props.integer_valued:
+			finite_mask = ~nan_mask
+			out[finite_mask] = np.round(out[finite_mask])
+
+		if props.non_negative:
+			finite_mask = ~nan_mask
+			out[finite_mask] = np.maximum(out[finite_mask], 0.0)
+
+		if props.bounded:
+			finite_mask = ~nan_mask
+			out[finite_mask] = np.clip(out[finite_mask], props.bound_lo, props.bound_hi)
+
+		if metadata is not None:
+			metadata["active_obs_effects"] = active_effects
+
+		return out
+
+	# ── Phase 1 effects ──
+
+	def _bias_drift(self, signal, T, cfg, rng):
+		sig_std = np.nanstd(_calibration_view(signal, cfg)) + 1e-12
+		B = rng.uniform(*cfg.obs_bias_drift_B_range) * sig_std
+		bias = B * _causal_bounded_state(T, rng, cfg.obs_bias_drift_L)
+		return signal + bias
+
+	def _gain_drift(self, signal, T, cfg, rng):
+		mode = cfg.obs_gain_drift_mode
+		if mode == "random":
+			mode = rng.choice(["smooth", "step", "periodic_reset"])
+
+		if mode == "step":
+			expected_per_context = float(rng.integers(1, 4))
+			hazard = min(1.0, expected_per_context / max(int(cfg.C), 1))
+			events = rng.random(T) < hazard
+			events[0] = False
+			factors = np.ones(T)
+			factors[events] = rng.uniform(*cfg.obs_gain_step_magnitude_range, size=int(events.sum()))
+			gain = np.cumprod(factors)
+			return signal * gain
+		elif mode == "periodic_reset":
+			interval = _inclusive_int(rng, cfg.obs_gain_reset_interval_range)
+			raw = _causal_bounded_state(T, rng, cfg.obs_gain_drift_L)
+			lo, hi = cfg.obs_gain_drift_range
+			gain = lo + (hi - lo) * (raw + 1.0) / 2.0
+			# Reset to 1.0 periodically
+			for t in range(0, T, interval):
+				window = min(5, T - t)
+				if window > 0:
+					alpha = np.arange(1, window + 1) / (window + 1)
+					gain[t:t + window] = (1 - alpha) * 1.0 + alpha * gain[t:t + window]
+			return signal * gain
+		else:  # smooth
+			raw = _causal_bounded_state(T, rng, cfg.obs_gain_drift_L)
+			lo, hi = cfg.obs_gain_drift_range
+			gain = lo + (hi - lo) * (raw + 1.0) / 2.0
+			return signal * gain
+
+	def _baseline_wander(self, signal, T, cfg, rng):
+		sig_std = np.nanstd(_calibration_view(signal, cfg)) + 1e-12
+		B = rng.uniform(*cfg.obs_baseline_wander_B_range) * sig_std
+		wander = B * _causal_bounded_state(T, rng, cfg.obs_baseline_wander_L)
+		return signal + wander
+
+	def _echo(self, signal, T, cfg, rng):
+		out = signal.copy()
+		n_echoes = _inclusive_int(rng, cfg.obs_echo_n_range)
+		for _ in range(n_echoes):
+			delay = _inclusive_int(rng, cfg.obs_echo_delay_range)
+			alpha = rng.uniform(*cfg.obs_echo_alpha_range)
+			if delay < T:
+				out[delay:] += alpha * signal[:T - delay]
+		return out
+
+	# ── Phase 2 effects ──
+
+	def _noise(self, signal, T, cfg, rng, noise_var_mult, lrd_vol_mult):
+		if str(getattr(cfg, "obs_noise_power_reference", "context")) == "full_series":
+			ref_signal = np.asarray(signal, dtype=float)
+		else:
+			C_ref = int(np.clip(int(getattr(cfg, "C", T)), 1, T))
+			ref_signal = np.asarray(signal[:C_ref], dtype=float)
+		finite_ref = ref_signal[np.isfinite(ref_signal)]
+		sig_power = (float(np.mean(np.square(finite_ref))) if finite_ref.size else 0.0) + 1e-12
+		snr_db = rng.uniform(*cfg.obs_noise_snr_range)
+		noise_power = sig_power / (10 ** (snr_db / 10))
+		base_std = np.sqrt(noise_power)
+
+		std_array = np.full(T, base_std)
+		if noise_var_mult is not None:
+			std_array *= np.sqrt(noise_var_mult)
+		if lrd_vol_mult is not None:
+			std_array *= lrd_vol_mult
+
+		if cfg.obs_noise_family == "random":
+			family_name = _weighted_choice(cfg.obs_noise_family_weights, rng)
+		else:
+			family_name = cfg.obs_noise_family
+		family = NoiseFamilyType(family_name)
+
+		if family == NoiseFamilyType.GAUSSIAN:
+			noise = rng.normal(0, 1, size=T) * std_array
+
+		elif family == NoiseFamilyType.STUDENT_T:
+			df = rng.uniform(*cfg.obs_student_df_range)
+			noise = rng.standard_t(df, size=T)
+			if df > 2:
+				noise /= np.sqrt(df / (df - 2))
+			noise *= std_array
+
+		elif family == NoiseFamilyType.LAPLACE:
+			noise = rng.laplace(0, 1.0 / np.sqrt(2), size=T) * std_array
+
+		elif family == NoiseFamilyType.HETEROSCEDASTIC_GAUSSIAN:
+			var_env = _causal_bounded_state(T, rng, cfg.obs_hetero_L)
+			lo_r, hi_r = cfg.obs_hetero_var_ratio_range
+			var_ratio = lo_r + (hi_r - lo_r) * (var_env + 1.0) / 2.0
+			noise = rng.normal(0, 1, size=T) * std_array * np.sqrt(var_ratio)
+
+		elif family == NoiseFamilyType.CAUCHY_MIXTURE:
+			contamination = rng.uniform(*cfg.obs_cauchy_contamination_range)
+			gauss = rng.normal(0, 1, size=T)
+			cauchy = rng.standard_cauchy(size=T) * cfg.obs_cauchy_scale
+			mask = rng.random(T) < contamination
+			noise = np.where(mask, cauchy, gauss) * std_array
+
+		elif family == NoiseFamilyType.COLORED_AR1:
+			rho = rng.uniform(*cfg.obs_colored_noise_rho_range)
+			white = rng.normal(0, 1, size=T)
+			colored = _colored_ar1(rho, white)
+			noise = colored * std_array
+
+		elif family == NoiseFamilyType.SKEW_NORMAL:
+			alpha_sn = rng.uniform(*cfg.obs_skew_alpha_range)
+			delta = alpha_sn / np.sqrt(1 + alpha_sn ** 2)
+			z1 = np.abs(rng.normal(0, 1, size=T))
+			z2 = rng.normal(0, 1, size=T)
+			noise = (delta * z1 + np.sqrt(1 - delta ** 2) * z2) * std_array
+		else:
+			noise = rng.normal(0, 1, size=T) * std_array
+
+		return signal + noise
+
+	def _burst_noise(self, signal, T, cfg, rng):
+		out = signal.copy()
+		sig_std = np.nanstd(_calibration_view(signal, cfg)) + 1e-12
+		t = 0
+		while t < T:
+			if rng.random() < cfg.obs_burst_noise_onset_rate:
+				burst_len = _inclusive_int(rng, cfg.obs_burst_noise_len_range)
+				mult = rng.uniform(*cfg.obs_burst_noise_var_mult_range)
+				end = min(t + burst_len, T)
+				out[t:end] += rng.normal(0, sig_std * np.sqrt(mult), size=end - t)
+				t = end
+			else:
+				t += 1
+		return out
+
+	def _spikes(self, signal, T, cfg, rng):
+		sig_std = np.nanstd(_calibration_view(signal, cfg)) + 1e-12
+		out = signal.copy()
+
+		if cfg.obs_spike_rate_time_varying:
+			rate_raw = _causal_bounded_state(T, rng, 0.005)
+			lo_r, hi_r = cfg.obs_spike_rate_range
+			spike_rate = lo_r + (hi_r - lo_r) * (rate_raw + 1.0) / 2.0
+		else:
+			spike_rate = np.full(T, rng.uniform(*cfg.obs_spike_rate_range))
+
+		spike_mask = rng.random(T) < spike_rate
+		n_spikes = spike_mask.sum()
+		if n_spikes == 0:
+			return out
+
+		lo_mag, hi_mag = cfg.obs_spike_magnitude_range
+		magnitudes = rng.uniform(lo_mag, hi_mag, size=n_spikes) * sig_std
+		direction_bias = rng.uniform(*cfg.obs_spike_direction_bias_range)
+		signs = np.where(rng.random(n_spikes) < direction_bias, 1.0, -1.0)
+
+		spike_values = magnitudes * signs
+		spike_indices = np.where(spike_mask)[0]
+
+		# Multi-step decay for some spikes
+		use_decay = (cfg.obs_spike_decay_enabled
+					 and rng.random() < cfg.obs_spike_decay_prob)
+
+		if use_decay:
+			half_life = _inclusive_int(rng, cfg.obs_spike_decay_halflife_range)
+			tau = half_life / np.log(2)
+			for i, idx in enumerate(spike_indices):
+				out[idx] += spike_values[i]
+				decay_len = min(int(half_life * 4), T - idx - 1)
+				if decay_len > 0:
+					dt = np.arange(1, decay_len + 1, dtype=float)
+					end = idx + 1 + decay_len
+					out[idx + 1:end] += spike_values[i] * np.exp(-dt / max(tau, 1))
+		else:
+			out[spike_mask] += spike_values
+
+		return out
+
+	def _transient_outliers(self, signal, T, cfg, rng):
+		out = signal.copy()
+		sig_std = np.nanstd(_calibration_view(signal, cfg)) + 1e-12
+		expected_n = cfg.obs_transient_rate_per_1000 * T / 1000.0
+		n_events = rng.poisson(expected_n)
+		if n_events == 0:
+			return out
+
+		for _ in range(n_events):
+			duration = _inclusive_int(rng, cfg.obs_transient_duration_range)
+			magnitude = rng.uniform(*cfg.obs_transient_magnitude_range) * sig_std
+			if rng.random() < 0.5:
+				magnitude = -magnitude
+			start = rng.integers(0, max(T - duration, 1))
+			end = min(start + duration, T)
+			ramp = _inclusive_int(rng, cfg.obs_transient_ramp_steps_range)
+
+			out[start:end] += magnitude
+			# Ramp in
+			ramp_in = min(ramp, end - start)
+			if ramp_in > 0:
+				alpha = np.arange(1, ramp_in + 1) / (ramp + 1)
+				out[start:start + ramp_in] = signal[start:start + ramp_in] + magnitude * alpha
+			# Ramp out
+			ramp_out = min(ramp, end - start)
+			if ramp_out > 0:
+				alpha = np.arange(1, ramp_out + 1) / (ramp + 1)
+				out[end - ramp_out:end] = signal[end - ramp_out:end] + magnitude * (1 - alpha[::-1])
+		return out
+
+	# ── Phase 3 effects ──
+
+	def _clipping(self, signal, T, cfg, rng):
+		mode = cfg.obs_clip_mode
+		if mode == "random":
+			mode = rng.choice(["hard", "soft", "asymmetric"])
+
+		pct = rng.uniform(*cfg.obs_clip_percentile_range)
+		finite = _finite_calibration_view(signal, cfg)
+		if len(finite) < 2:
+			return signal
+
+		if mode == "soft":
+			gain = rng.uniform(*cfg.obs_soft_clip_gain_range)
+			center = np.nanmedian(finite)
+			sig_range = np.percentile(finite, 100 - pct) - np.percentile(finite, pct)
+			return center + (sig_range / 2) * np.tanh(gain * (signal - center) / (sig_range / 2 + 1e-12))
+		elif mode == "asymmetric":
+			lo_pct = rng.uniform(0.5, pct)
+			hi_pct = rng.uniform(0.5, pct)
+			lo = np.percentile(finite, lo_pct)
+			hi = np.percentile(finite, 100 - hi_pct)
+			return np.clip(signal, lo, hi)
+		else:  # hard
+			lo = np.percentile(finite, pct)
+			hi = np.percentile(finite, 100 - pct)
+			return np.clip(signal, lo, hi)
+
+	def _quantization(self, signal, cfg, rng):
+		mode = cfg.obs_quant_mode
+		if mode == "random":
+			mode = rng.choice(["uniform", "log", "dead_zone"])
+
+		n_levels = _inclusive_int(rng, cfg.obs_quant_levels_range)
+		finite = _finite_calibration_view(signal, cfg)
+		if len(finite) < 2:
+			return signal
+		sig_min, sig_max = np.min(finite), np.max(finite)
+		sig_range = sig_max - sig_min + 1e-12
+
+		if mode == "log":
+			# mu-law companding
+			mu = 255.0
+			centered = (signal - sig_min) / sig_range * 2 - 1  # [-1, 1]
+			compressed = np.sign(centered) * np.log1p(mu * np.abs(centered)) / np.log1p(mu)
+			delta = 2.0 / n_levels
+			quantized = np.round(compressed / delta) * delta
+			# Expand back
+			expanded = np.sign(quantized) * (1.0 / mu) * ((1 + mu) ** np.abs(quantized) - 1)
+			return (expanded + 1) / 2 * sig_range + sig_min
+		elif mode == "dead_zone":
+			width = rng.uniform(*cfg.obs_quant_dead_zone_width_range) * sig_range
+			center = (sig_min + sig_max) / 2
+			out = signal.copy()
+			dead = np.abs(signal - center) < width / 2
+			out[dead] = center
+			# Quantize the rest
+			delta = sig_range / n_levels
+			non_dead = ~dead
+			out[non_dead] = np.round((signal[non_dead] - sig_min) / delta) * delta + sig_min
+			return out
+		else:  # uniform
+			delta = sig_range / n_levels
+			return np.round((signal - sig_min) / delta) * delta + sig_min
+
+	def _wrap_around(self, signal, cfg, rng):
+		bits = _inclusive_int(rng, cfg.obs_wrap_bits_range)
+		threshold = 2 ** bits
+		signed = rng.random() < cfg.obs_wrap_signed_prob
+
+		# Shift signal to start near 0
+		ref = _finite_calibration_view(signal, cfg)
+		shifted = signal - (float(np.min(ref)) if ref.size else 0.0)
+		if signed:
+			half = threshold / 2
+			return ((shifted + half) % threshold) - half
+		else:
+			return shifted % threshold
+
+	def _censoring(self, signal, cfg, rng):
+		mode = cfg.obs_censor_mode
+		if mode == "random":
+			mode = rng.choice(["left", "right", "both"])
+
+		pct = rng.uniform(*cfg.obs_censor_percentile_range)
+		out = signal.copy()
+		finite = _finite_calibration_view(signal, cfg)
+		if len(finite) < 2:
+			return out
+
+		if mode in ("left", "both"):
+			lo = np.percentile(finite, pct)
+			finite_mask = np.isfinite(out)
+			out[finite_mask] = np.maximum(out[finite_mask], lo)
+		if mode in ("right", "both"):
+			hi = np.percentile(finite, 100 - pct)
+			finite_mask = np.isfinite(out)
+			out[finite_mask] = np.minimum(out[finite_mask], hi)
+		return out
+
+	# ── Phase 4 effects ──
+
+	def _stuck_sensor(self, signal, T, cfg, rng):
+		out = signal.copy()
+		finite_ref = _finite_calibration_view(signal, cfg)
+		rail_lo = float(np.min(finite_ref)) if len(finite_ref) else 0.0
+		rail_hi = float(np.max(finite_ref)) if len(finite_ref) else 0.0
+		calibration_std = float(np.std(finite_ref)) + 1e-12 if len(finite_ref) else 1.0
+		n_seg = _inclusive_int(rng, cfg.obs_stuck_n_segments_range)
+		mode = cfg.obs_stuck_mode
+		if mode == "random":
+			mode = _weighted_choice(cfg.obs_stuck_mode_weights, rng)
+
+		for _ in range(n_seg):
+			duration = _inclusive_int(rng, cfg.obs_stuck_duration_range)
+			duration = min(duration, T // 3)
+			start = rng.integers(0, max(T - duration, 1))
+			end = min(start + duration, T)
+
+			if mode == "zero":
+				out[start:end] = 0.0
+			elif mode == "sentinel":
+				val = rng.choice(cfg.obs_stuck_sentinel_values)
+				out[start:end] = val
+			elif mode == "railed":
+				val = rail_hi if rng.random() < 0.5 else rail_lo
+				out[start:end] = val
+			elif mode == "drift":
+				base_val = out[start]
+				drift_rate = rng.uniform(-0.01, 0.01) * calibration_std
+				out[start:end] = base_val + drift_rate * np.arange(0, end - start)
+			else:  # last_value
+				out[start:end] = out[start]
+		return out
+
+	def _dropout(self, signal, T, cfg, rng):
+		out = signal.copy()
+		mode = cfg.obs_dropout_mode
+		if mode == "random":
+			mode = _weighted_choice(cfg.obs_dropout_mode_weights, rng)
+
+		# Build dropout mask (bursts)
+		drop_mask = np.zeros(T, dtype=bool)
+		t = 0
+		while t < T:
+			if rng.random() < cfg.obs_dropout_burst_rate:
+				burst_len = _inclusive_int(rng, cfg.obs_dropout_burst_len_range)
+				end = min(t + burst_len, T)
+				drop_mask[t:end] = True
+				t = end
+			else:
+				t += 1
+
+		# Periodic dropout
+		if cfg.obs_dropout_periodic_enabled and rng.random() < cfg.obs_dropout_periodic_prob:
+			period = _inclusive_int(rng, cfg.obs_dropout_periodic_period_range)
+			dur = _inclusive_int(rng, cfg.obs_dropout_periodic_duration_range)
+			for start in range(0, T, period):
+				drop_mask[start:min(start + dur, T)] = True
+
+		if not drop_mask.any():
+			return out
+
+		if mode == "zero":
+			out[drop_mask] = 0.0
+		elif mode == "nan":
+			out = out.astype(float)
+			out[drop_mask] = np.nan
+		elif mode == "forward_fill":
+			indices = np.where(drop_mask)[0]
+			if len(indices) > 0:
+				# Set dropped values to NaN, then forward-fill
+				out[indices] = np.nan
+				# Find last valid value for each position
+				valid_mask = ~np.isnan(out)
+				if valid_mask[0] == False:
+					out[0] = 0.0
+					valid_mask[0] = True
+				# Use pandas-free forward fill: accumulate last valid index
+				idx = np.where(valid_mask, np.arange(T), 0)
+				np.maximum.accumulate(idx, out=idx)
+				out = out[idx]
+		elif mode == "interpolated":
+			valid = ~drop_mask
+			if valid.sum() >= 2:
+				t_valid = np.where(valid)[0]
+				out = np.interp(np.arange(T), t_valid, out[t_valid])
+		return out
+
+	def _duplicate_values(self, signal, T, cfg, rng):
+		out = signal.copy()
+		# Decide which positions trigger duplication (vectorised)
+		dup_mask = rng.random(T - 1) < cfg.obs_duplicate_rate
+		dup_indices = np.where(dup_mask)[0]
+		for t in dup_indices:
+			n_dup = _inclusive_int(rng, cfg.obs_duplicate_count_range)
+			end = min(t + n_dup, T)
+			out[t + 1:end] = out[t]
+		return out
+
+	def _jitter(self, signal, T, cfg, rng):
+		mode = cfg.obs_jitter_mode
+		if mode == "random":
+			mode = rng.choice(["iid", "linear_drift"])
+
+		t_nominal = np.arange(T, dtype=float)
+
+		if mode == "linear_drift":
+			drift_rate = rng.uniform(*cfg.obs_jitter_linear_drift_rate_range)
+			jitter = drift_rate * t_nominal
+			jitter += rng.normal(0, cfg.obs_jitter_std_steps * 0.2, size=T)
+		else:  # iid
+			jitter = rng.normal(0, cfg.obs_jitter_std_steps, size=T)
+
+		jitter[0] = 0
+		jitter[-1] = 0
+		t_jittered = np.clip(t_nominal + jitter, 0, T - 1)
+		# Sample the latent signal at the jittered observation timestamps. Sorting
+		# timestamps without applying the same permutation to values breaks the
+		# time/value correspondence when samples cross. np.interp accepts query
+		# points in arbitrary order, so no sorting is needed here.
+		return np.interp(t_jittered, t_nominal, signal)
+
+	def _polarity_errors(self, signal, T, cfg, rng):
+		out = signal.copy()
+		t = 0
+		while t < T:
+			if rng.random() < cfg.obs_polarity_error_rate:
+				burst_len = _inclusive_int(rng, cfg.obs_polarity_burst_len_range)
+				end = min(t + burst_len, T)
+				out[t:end] = -out[t:end]
+				t = end
+			else:
+				t += 1
+		return out
+
+	# ── Phase 5 effects ──
+
+	def _aggregation(self, signal, T, cfg, rng):
+		out = signal.copy()
+		frac = rng.uniform(*cfg.obs_agg_fraction_range)
+		window = _inclusive_int(rng, cfg.obs_agg_window_range)
+		agg_len = int(T * frac)
+
+		# Usually aggregate the "old" (start) part
+		if rng.random() < 0.7:
+			start, end = 0, agg_len
+		else:
+			start = rng.integers(0, max(T - agg_len, 1))
+			end = min(start + agg_len, T)
+
+		for t in range(start, end, window):
+			block_end = min(t + window, end)
+			block = out[t:block_end]
+			if np.any(np.isfinite(block)):
+				block_mean = np.nanmean(block)
+				finite_mask = np.isfinite(out[t:block_end])
+				out[t:block_end][finite_mask] = block_mean
+		return out
+
+	def _lossy_smoothing(self, signal, T, cfg, rng):
+		window = _inclusive_int(rng, cfg.obs_smooth_window_range)
+		out = signal.copy()
+		nan_mask = np.isnan(signal)
+		if nan_mask.all():
+			return out
+		if rng.random() < 0.5:
+			# EMA — skip NaN positions
+			alpha = 2.0 / (window + 1)
+			for t in range(1, T):
+				if nan_mask[t]:
+					continue
+				prev = out[t - 1] if not nan_mask[t - 1] else signal[t]
+				out[t] = alpha * signal[t] + (1 - alpha) * prev
+		else:
+			# SMA — only smooth non-NaN regions
+			finite = ~nan_mask
+			if finite.sum() >= window:
+				kernel = np.ones(window) / window
+				smoothed = np.convolve(np.where(finite, signal, 0), kernel, mode="same")
+				count = np.convolve(finite.astype(float), kernel, mode="same")
+				valid = count > 0.5
+				out[valid & finite] = smoothed[valid & finite] / count[valid & finite]
+		return out
+
+	def _human_rounding(self, signal, cfg, rng):
+		finite = _finite_calibration_view(signal, cfg)
+		if len(finite) < 2:
+			return signal
+		sig_range = np.max(finite) - np.min(finite) + 1e-12
+		target_levels = rng.integers(10, 200)
+		ideal_factor = sig_range / target_levels
+		# Pick nearest "nice" factor
+		factors = np.array(cfg.obs_rounding_factors, dtype=float)
+		idx = np.argmin(np.abs(factors - ideal_factor))
+		R = factors[idx]
+		if R < 1e-10:
+			R = 1.0
+		return np.round(signal / R) * R
+
+	def _resolution_change(self, signal, T, cfg, rng):
+		out = signal.copy()
+		cp = rng.integers(T // 4, 3 * T // 4)
+		coarse_levels = _inclusive_int(rng, cfg.obs_resolution_coarse_levels_range)
+		fine_levels = _inclusive_int(rng, cfg.obs_resolution_fine_levels_range)
+
+		finite = _finite_calibration_view(signal, cfg)
+		if len(finite) < 2:
+			return out
+		sig_min, sig_max = np.min(finite), np.max(finite)
+		sig_range = sig_max - sig_min + 1e-12
+		if rng.random() < 0.5:
+			delta1, delta2 = sig_range / coarse_levels, sig_range / fine_levels
+			split = cp
+		else:
+			delta1, delta2 = sig_range / fine_levels, sig_range / coarse_levels
+			split = cp
+
+		out[:split] = np.round((signal[:split] - sig_min) / delta1) * delta1 + sig_min
+		out[split:] = np.round((signal[split:] - sig_min) / delta2) * delta2 + sig_min
+		return out
+
+	def _calibration_artifacts(self, signal, T, cfg, rng):
+		out = signal.copy()
+		interval = _inclusive_int(rng, cfg.obs_cal_interval_range)
+		pattern_len = _inclusive_int(rng, cfg.obs_cal_pattern_len_range)
+		sig_std = np.nanstd(_calibration_view(signal, cfg)) + 1e-12
+		magnitude = rng.uniform(*cfg.obs_cal_magnitude_range) * sig_std
+		pattern = np.zeros(pattern_len)
+		pattern[: pattern_len // 2] = magnitude
+		pattern[pattern_len // 2:] = -magnitude * 0.3
+
+		for t in range(0, T, interval):
+			for p_idx in range(pattern_len):
+				if t + p_idx < T:
+					out[t + p_idx] += pattern[p_idx]
+		return out
+
+	def _permanent_shift(self, signal, T, cfg, rng):
+		out = signal.copy()
+		sig_std = np.nanstd(_calibration_view(signal, cfg)) + 1e-12
+		n_shifts = _inclusive_int(rng, cfg.obs_permanent_shift_n_range)
+
+		for _ in range(n_shifts):
+			cp = rng.integers(T // 10, T - T // 10)
+			mode = cfg.obs_permanent_shift_mode
+			if mode == "random":
+				mode = "additive" if rng.random() < 0.6 else "multiplicative"
+
+			if mode == "additive":
+				mag = rng.uniform(*cfg.obs_permanent_shift_magnitude_range) * sig_std
+				if rng.random() < 0.5:
+					mag = -mag
+				out[cp:] += mag
+			else:
+				factor = rng.uniform(0.5, 2.0)
+				out[cp:] *= factor
+		return out
+
+
+# ============================================================
+# 17. GENERATOR
+# ============================================================
+
+# Multiprocessing defaults: prefer forkserver/spawn over fork.  Forking a
+# long-running parent after NumPy/SciPy/tqdm have been used can hang or OOM,
+# especially when earlier splits are still resident in memory.  Override with
+# SYNTH_MP_START_METHOD=fork|forkserver|spawn if needed.
+def _select_mp_context() -> Tuple[_mp.context.BaseContext, str]:
+	available = _mp.get_all_start_methods()
+	requested = os.environ.get("SYNTH_MP_START_METHOD", "").strip().lower()
+	if requested:
+		if requested not in available:
+			raise RuntimeError(
+				f"SYNTH_MP_START_METHOD={requested!r} is not available; "
+				f"available methods are {available}"
+			)
+		method = requested
+	elif "forkserver" in available:
+		method = "forkserver"
+	elif "spawn" in available:
+		method = "spawn"
+	else:
+		method = "fork"
+	return _mp.get_context(method), method
+
+
+def _mp_maxtasksperchild(default: int = 16) -> Optional[int]:
+	value = os.environ.get("SYNTH_MP_MAX_TASKS_PER_CHILD")
+	if value is None or value == "":
+		return default
+	try:
+		parsed = int(value)
+	except ValueError as exc:
+		raise RuntimeError(
+			"SYNTH_MP_MAX_TASKS_PER_CHILD must be an integer"
+		) from exc
+	return None if parsed <= 0 else parsed
+
+
+def _mp_result_timeout() -> Optional[float]:
+	value = os.environ.get("SYNTH_MP_RESULT_TIMEOUT_SEC")
+	if value is None or value == "":
+		return None
+	try:
+		parsed = float(value)
+	except ValueError as exc:
+		raise RuntimeError(
+			"SYNTH_MP_RESULT_TIMEOUT_SEC must be a number of seconds"
+		) from exc
+	return None if parsed <= 0 else parsed
+
+def _master_seed_material(seed: Optional[int]) -> Tuple[int, ...]:
+	"""Resolve one call-level seed into stable entropy shared by every row."""
+	ss = np.random.SeedSequence(seed)
+	return tuple(int(x) for x in ss.generate_state(4, dtype=np.uint32).tolist())
+
+
+def _row_rng(seed_material: Tuple[int, ...], row_index: int) -> np.random.Generator:
+	"""Deterministic RNG for one global row, independent of chunks/workers."""
+	ss = np.random.SeedSequence(entropy=list(seed_material), spawn_key=(int(row_index),))
+	return np.random.default_rng(ss)
+
+
+class _StructuralGenerationReject(RuntimeError):
+	"""Internal retry signal for semantic failures before observation noise."""
+	def __init__(self, reason: str):
+		super().__init__(reason)
+		self.reason = str(reason)
+
+
+def _empty_realized_summary() -> Dict[str, Any]:
+	return {
+		"rows": 0,
+		"observation_profiles": {},
+		"observation_noise_families": {},
+		"observation_effects": {},
+		"trend_types": {},
+		"probabilistic_laws": {},
+		"probabilistic_subtypes": {},
+		"canonical_period_bands": {},
+		"canonical_reset_modes": {},
+		"intermittency_modes": {},
+		"ar_vol_models": {},
+		"lrd_modes": {},
+		"seasonal_independent_component_counts": {},
+		"seasonal_period_sources": {},
+		"rows_with_changepoints": 0,
+		"total_changepoints": 0,
+		"rows_with_impulses": 0,
+		"total_impulses": 0,
+	}
+
+
+def _increment_counter(counter: Dict[str, int], key: Any, amount: int = 1) -> None:
+	key = str(key)
+	counter[key] = int(counter.get(key, 0)) + int(amount)
+
+
+def _accumulate_realized(summary: Dict[str, Any], metadata: Optional[dict]) -> None:
+	if metadata is None:
+		return
+	summary["rows"] += 1
+	_increment_counter(summary["observation_profiles"], metadata.get("observation_profile", "unknown"))
+	_increment_counter(
+		summary["observation_noise_families"],
+		metadata.get("observation_noise_family", "unknown"),
+	)
+	for effect in metadata.get("active_obs_effects", []) or []:
+		_increment_counter(summary["observation_effects"], effect)
+	_increment_counter(summary["trend_types"], metadata.get("trend_type", "none"))
+	_increment_counter(
+		summary["probabilistic_laws"], metadata.get("probabilistic_law", "unspecified")
+	)
+	_increment_counter(
+		summary["probabilistic_subtypes"], metadata.get("probabilistic_subtype", "default")
+	)
+	canonical = metadata.get("canonical_process") or {}
+	if canonical.get("period_band") is not None:
+		_increment_counter(summary["canonical_period_bands"], canonical["period_band"])
+	if canonical.get("type") == "cumulative_counter":
+		_increment_counter(summary["canonical_reset_modes"],
+			"reset" if canonical.get("reset") else "monotone")
+	_increment_counter(
+		summary["intermittency_modes"], metadata.get("intermittency_mode", "none")
+	)
+	_increment_counter(summary["ar_vol_models"], metadata.get("ar_vol_model", "none"))
+	_increment_counter(summary["lrd_modes"], metadata.get("lrd_mode", "none"))
+	seas = metadata.get("seasonality", {}) or {}
+	_increment_counter(
+		summary["seasonal_independent_component_counts"],
+		seas.get("independent_component_count", 0),
+	)
+	for source in seas.get("period_sources", []) or []:
+		_increment_counter(summary["seasonal_period_sources"], source)
+	n_cp = int(metadata.get("n_changepoints", 0) or 0)
+	n_imp = int(metadata.get("n_impulse_events", 0) or 0)
+	summary["total_changepoints"] += n_cp
+	summary["total_impulses"] += n_imp
+	summary["rows_with_changepoints"] += int(n_cp > 0)
+	summary["rows_with_impulses"] += int(n_imp > 0)
+
+
+def _merge_realized(target: Dict[str, Any], source: Dict[str, Any]) -> None:
+	for key in ("rows", "rows_with_changepoints", "total_changepoints",
+				"rows_with_impulses", "total_impulses"):
+		target[key] += int(source.get(key, 0))
+	for key in (
+			"observation_profiles", "observation_noise_families",
+			"observation_effects", "trend_types", "probabilistic_laws",
+			"probabilistic_subtypes", "canonical_period_bands", "canonical_reset_modes",
+			"intermittency_modes", "ar_vol_models", "lrd_modes",
+			"seasonal_independent_component_counts", "seasonal_period_sources",
+	):
+		for name, count in (source.get(key, {}) or {}).items():
+			_increment_counter(target[key], name, int(count))
+
+
+def _worker_generate_chunk(args):
+	"""Worker entry point for multiprocessing.Pool.
+
+	Generates a contiguous chunk of series in a subprocess. Top-level so it
+	is picklable on every start method (fork / spawn / forkserver).
+
+	Parameters (packed in a tuple for `Pool.imap_unordered`)
+	-------------------------------------------------------
+	config           : GeneratorConfig                 — picklable dataclass
+	start, end       : int                              — global row indices
+	seed_material    : tuple[int, ...]                 — call-level stable entropy
+	return_metadata  : bool
+	strict           : bool
+	dtype            : numpy dtype for the returned chunk
+
+	Returns
+	-------
+	(start, chunk_array, metadata_list, local_stats)
+	  chunk_array.shape == (end - start, T)
+	"""
+	config, start, end, seed_material, return_metadata, strict, dtype = args
+	seed_material = tuple(int(x) for x in seed_material)
+
+	# Rebuild generator from config (modules are stateless; cheap)
+	gen = SyntheticTimeSeriesGenerator(config)
+	T = gen.T
+	n = end - start
+
+	chunk = np.empty((n, T), dtype=dtype)
+	metas: List[dict] = [] if return_metadata else None
+	local_stats = {
+		"n_attempts": 0,
+		"n_rejected": 0,
+		"n_dropped": 0,
+		"retries_per_row": [],
+		"rejection_reasons": {},
+		"valid_rows": [],   # local indices that were successfully filled
+		"realized": _empty_realized_summary(),
+	}
+
+	max_att = config.max_retries if (config.validation_enabled or config.pre_observation_validation_enabled) else 1
+	for local_i in range(n):
+		rng = _row_rng(seed_material, start + local_i)
+		series = None
+		meta: Optional[dict] = None
+		attempts_used = 0
+		for attempt in range(max_att):
+			meta = {}
+			local_stats["n_attempts"] += 1
+			attempts_used = attempt + 1
+			try:
+				candidate = gen._generate_single(rng, meta)
+			except _StructuralGenerationReject as exc:
+				reason = exc.reason
+				local_stats["n_rejected"] += 1
+				local_stats["rejection_reasons"][reason] = local_stats["rejection_reasons"].get(reason, 0) + 1
+				continue
+			ok, reason = gen._validate_with_reason(candidate)
+			if ok:
+				series = candidate
+				break
+			local_stats["n_rejected"] += 1
+			local_stats["rejection_reasons"][reason] = \
+				local_stats["rejection_reasons"].get(reason, 0) + 1
+		local_stats["retries_per_row"].append(attempts_used)
+
+		if series is None:
+			local_stats["n_dropped"] += 1
+			if strict:
+				raise RuntimeError(
+					f"Failed to generate a valid series after {max_att} "
+					f"retries (global series index {start + local_i}). "
+					f"Rejection reasons so far: {local_stats['rejection_reasons']}"
+				)
+			continue  # leaves row as garbage; main process skips it via valid_rows
+
+		chunk[local_i] = series  # implicit cast to dtype
+		local_stats["valid_rows"].append(local_i)
+		_accumulate_realized(local_stats["realized"], meta)
+		if return_metadata and metas is not None:
+			metas.append(meta if meta is not None else {})
+
+	return start, chunk, metas, local_stats
+
+
+# A production stage contains many generator components.  The online producer
+# initializes one shared process pool with every component config and submits
+# only compact ``(component_index, start, end)`` work items.  Keeping this
+# context in each worker avoids serializing a large GeneratorConfig with every
+# chunk and, more importantly, avoids creating one process pool per component.
+_COMPONENT_WORKER_CONFIGS = None
+_COMPONENT_WORKER_SEED_MATERIALS = None
+_COMPONENT_WORKER_DTYPE = None
+
+
+def _initialize_component_worker(configs, seed_materials, dtype) -> None:
+	"""Initialize one global-pool worker with immutable component state."""
+	global _COMPONENT_WORKER_CONFIGS
+	global _COMPONENT_WORKER_SEED_MATERIALS
+	global _COMPONENT_WORKER_DTYPE
+	_COMPONENT_WORKER_CONFIGS = tuple(configs)
+	_COMPONENT_WORKER_SEED_MATERIALS = tuple(
+		tuple(int(value) for value in material) for material in seed_materials
+	)
+	_COMPONENT_WORKER_DTYPE = np.dtype(dtype)
+
+
+def _worker_generate_component_chunk(args):
+	"""Generate one tagged component chunk from shared worker state."""
+	component_index, start, end = (int(value) for value in args)
+	if (
+		_COMPONENT_WORKER_CONFIGS is None
+		or _COMPONENT_WORKER_SEED_MATERIALS is None
+		or _COMPONENT_WORKER_DTYPE is None
+	):
+		raise RuntimeError("Global component worker was not initialized")
+	if component_index < 0 or component_index >= len(_COMPONENT_WORKER_CONFIGS):
+		raise IndexError(f"Invalid component index {component_index}")
+	result = _worker_generate_chunk((
+		_COMPONENT_WORKER_CONFIGS[component_index],
+		start,
+		end,
+		_COMPONENT_WORKER_SEED_MATERIALS[component_index],
+		False,
+		True,
+		_COMPONENT_WORKER_DTYPE,
+	))
+	return (component_index, *result)
+
+
+class CanonicalProcessModule:
+	"""Small, auditable process laws with geometry expressed relative to C."""
+
+	@staticmethod
+	def _period(config: GeneratorConfig, rng: np.random.Generator) -> Tuple[int, str, float]:
+		band = str(_weighted_choice(config.canonical_visible_cycle_band_weights, rng))
+		lo, hi = config.canonical_visible_cycle_ranges[band]
+		cycles = float(np.exp(rng.uniform(np.log(lo), np.log(hi))))
+		return max(3, int(round(config.C / cycles))), band, cycles
+
+	@staticmethod
+	def _pulse(signal: np.ndarray, center: int, width: int, height: float,
+			shape: str) -> None:
+		if shape == "needle" or width == 1:
+			if 0 <= center < len(signal):
+				signal[center] += height
+			return
+		start = center - width // 2
+		for j in range(width):
+			idx = start + j
+			if 0 <= idx < len(signal):
+				if shape == "triangle":
+					value = max(0.2, 1.0 - abs(j - width // 2) / max(width / 2, 1))
+				elif shape == "shoulder":
+					value = 1.0 if j == width // 2 else 0.25
+				else:
+					value = 1.0
+				signal[idx] += height * value
+
+	def __call__(self, T: int, config: GeneratorConfig, rng: np.random.Generator,
+			metadata: Optional[dict] = None) -> np.ndarray:
+		kind = config.canonical_process_type
+		C = config.C
+		if kind == "periodic_pulse":
+			period, band, cycles = self._period(config, rng)
+			width_frac = float(rng.uniform(*config.canonical_pulse_width_fraction_range))
+			width = max(1, int(round(width_frac * period)))
+			height = float(np.exp(rng.uniform(np.log(1.0), np.log(20.0))))
+			phase = int(rng.integers(0, period))
+			shape = str(rng.choice(["needle", "triangle", "plateau", "shoulder"],
+				p=[0.45, 0.25, 0.15, 0.15]))
+			signal = np.full(T, float(rng.uniform(0.0, 1.0)))
+			for center in range(phase, T, period):
+				if rng.random() < 0.05:
+					continue
+				jitter = int(rng.integers(-1, 2)) if rng.random() < 0.15 else 0
+				cycle_height = height * (float(rng.uniform(0.75, 1.25)) if rng.random() < 0.20 else 1.0)
+				self._pulse(signal, center + jitter, width, cycle_height, shape)
+			if metadata is not None:
+				metadata["canonical_process"] = dict(type=kind, period=period,
+					period_band=band, visible_cycles=cycles, width=width, shape=shape)
+			return signal
+
+		lo, hi = config.canonical_events_per_context_range
+		events_per_context = int(rng.integers(int(lo), int(hi) + 1))
+		n_events = max(1, int(rng.poisson(events_per_context * T / C)))
+		if kind == "cumulative_counter":
+			jumps = np.zeros(T)
+			positions = rng.integers(0, T, size=n_events)
+			np.add.at(jumps, positions, rng.choice([1.0, 2.0, 3.0, 5.0], size=n_events,
+				p=[0.65, 0.22, 0.10, 0.03]))
+			signal = np.cumsum(jumps)
+			reset = bool(rng.random() < 0.35)
+			if reset:
+				period, band, cycles = self._period(config, rng)
+				phase = int(rng.integers(0, period))
+				boundaries = [0] + list(range(phase, T, period)) + [T]
+				for start, end in zip(boundaries[:-1], boundaries[1:]):
+					signal[start:end] = np.cumsum(jumps[start:end])
+			else:
+				period = band = cycles = None
+			if metadata is not None:
+				metadata["canonical_process"] = dict(type=kind, events_per_context=events_per_context,
+					reset=reset, period=period, period_band=band, visible_cycles=cycles)
+			return signal
+
+		if kind == "bounded_stock":
+			capacity = float(rng.uniform(4.0, 20.0))
+			state = float(rng.uniform(0.0, capacity))
+			signal = np.empty(T)
+			positions = sorted(int(v) for v in rng.integers(0, T, size=n_events))
+			start = 0
+			for pos in positions + [T]:
+				signal[start:pos] = state
+				if pos < T:
+					change = float(rng.uniform(0.15, 0.65) * capacity)
+					state = float(np.clip(state + (change if rng.random() < 0.52 else -change), 0.0, capacity))
+				start = pos
+			if metadata is not None:
+				metadata["canonical_process"] = dict(type=kind, events_per_context=events_per_context,
+					capacity=capacity)
+			return signal
+
+		if kind == "threshold_hysteresis":
+			period, band, cycles = self._period(config, rng)
+			t = np.arange(T, dtype=float)
+			phase = rng.uniform(0, 2 * np.pi)
+			driver = np.sin(2 * np.pi * t / period + phase)
+			driver += 0.2 * _causal_bounded_state(T, rng, max(0.005, 8.0 / C))
+			state = int(driver[0] > 0)
+			signal = np.empty(T)
+			for i, value in enumerate(driver):
+				if state == 0 and value >= 0.35:
+					state = 1
+				elif state == 1 and value <= -0.35:
+					state = 0
+				signal[i] = 2.0 * state + 0.08 * value
+			if metadata is not None:
+				metadata["canonical_process"] = dict(type=kind, period=period,
+					period_band=band, visible_cycles=cycles)
+			return signal
+
+		if kind == "refractory_renewal":
+			minimum_gap = max(2, int(round(C * rng.uniform(1 / 64, 1 / 16))))
+			mean_extra_gap = max(2, int(round(C * rng.uniform(1 / 32, 1 / 8))))
+			signal = np.zeros(T)
+			center = int(rng.integers(0, minimum_gap + mean_extra_gap))
+			event_count = 0
+			while center < T:
+				height = float(np.exp(rng.uniform(np.log(0.5), np.log(8.0))))
+				width = int(rng.integers(1, 5))
+				self._pulse(signal, center, width, height, "shoulder")
+				center += minimum_gap + int(rng.exponential(mean_extra_gap))
+				event_count += 1
+			if metadata is not None:
+				metadata["canonical_process"] = dict(type=kind, minimum_gap=minimum_gap,
+					mean_extra_gap=mean_extra_gap, event_count=event_count)
+			return signal
+
+		raise ValueError(f"Unknown canonical process type: {kind}")
+
+
+class SyntheticTimeSeriesGenerator:
+	"""
+    Orchestrates all pipeline stages to produce an (N_series, T) array.
+    Each series also returns a metadata dict with ground-truth labels.
+    """
+
+	def __init__(self, config: GeneratorConfig):
+		self.config = config
+		self.T = config.total_length
+
+		self._seasonality = SeasonalityModule()
+		self._latent_calendar = LatentCalendarLayer()
+		self._fm = FMModule()
+		self._am = AMModule()
+		self._lagged_driver = LaggedDriverModule()
+		self._trend = TrendModule()
+		self._impulse = ImpulseResponseModule()
+		self._changepoint = ChangepointModule()
+		self._ar_residual = ARResidualModule()
+		self._lrd = LongRangeDependenceModule()
+		self._intermittency = IntermittencyModule()
+		self._scale_offset = ScaleOffsetModule()
+		self._observation = ObservationModule()
+
+	def generate(
+			self, N_series: int, seed: int = None, return_metadata: bool = False,
+			*, strict: bool = True, return_rejection_stats: bool = False,
+			n_workers: Optional[int] = None,
+			dtype=np.float32,
+			show_progress: bool = True,
+			desc: Optional[str] = None,
+			chunk_size: Optional[int] = None,
+	):
+		"""Generate N_series synthetic time series.
+
+        Parameters
+        ----------
+        N_series : int
+            Number of series to generate.
+        seed : int, optional
+            Master seed. Each global row derives its own deterministic RNG from
+            ``(seed, row_index)``, so results are invariant to worker count, chunk
+            size, task scheduling, and serial versus parallel execution.
+        return_metadata : bool
+            If True, also return a list of per-series metadata dicts.
+        strict : bool
+            If True (default), raise RuntimeError when a valid series cannot
+            be produced after ``max_retries`` attempts. If False, skip invalid
+            series silently and return fewer rows.
+        return_rejection_stats : bool
+            If True, append a dict with per-reason rejection counts to the
+            return tuple.
+        n_workers : int, optional
+            Number of worker processes for parallel generation.
+              * None (default) → os.cpu_count() (use all cores)
+              * 1              → serial execution with the same per-row RNGs as
+                                 the parallel path
+              * >1             → parallel via multiprocessing.Pool
+            For N_series < 256, this auto-degrades to serial regardless.
+        dtype : numpy dtype
+            Output array dtype. Default ``np.float32`` halves memory vs float64
+            and is generally what foundation-model training pipelines consume.
+            The internal pipeline still computes in float64 for numerical
+            stability; the cast happens only on the final write into the
+            preallocated buffer. Pass ``np.float64`` to preserve full precision.
+        show_progress : bool
+            Show a tqdm progress bar for this generation call.
+        desc : str, optional
+            Description label for the progress bar (e.g. "Stage 03/50").
+        chunk_size : int, optional
+            Number of series per work unit handed to a worker. None → auto-pick
+            ~64 chunks per worker for good load balance with low IPC overhead.
+        """
+		T = self.T
+		seed_material = _master_seed_material(seed)
+
+		# ── Decide execution mode ──
+		if n_workers is None:
+			n_workers = max(1, (os.cpu_count() or 1))
+		# Below this threshold, parallelism is pure overhead.
+		if N_series < 256 or n_workers <= 1:
+			return self._generate_serial(
+				N_series, seed_material, return_metadata, strict, return_rejection_stats,
+				dtype, show_progress, desc,
+			)
+
+		# ── Parallel path ──
+		# Auto chunk_size: aim for ~64 chunks per worker. Bounded so we never
+		# ship absurdly large or tiny chunks across the pipe.
+		if chunk_size is None:
+			chunk_size = max(32, min(4096, N_series // (n_workers * 64) or 1))
+		n_chunks = (N_series + chunk_size - 1) // chunk_size
+
+		# Preallocate output buffer (this is the big memory win vs. vstack)
+		dataset = np.empty((N_series, T), dtype=dtype)
+		all_metadata: Optional[List[Optional[dict]]] = (
+			[None] * N_series if return_metadata else None
+		)
+
+		stats = {
+			"n_attempts": 0,
+			"n_rejected": 0,
+			"n_dropped": 0,
+			"retries_per_row": [0] * N_series,
+			"realized": _empty_realized_summary(),
+			"rejection_reasons": {},
+		}
+		# Track which rows are actually valid (for non-strict mode where some
+		# rows may be skipped and need to be compacted out at the end).
+		valid_mask = np.zeros(N_series, dtype=bool)
+
+		# Every task receives the same call-level entropy; each worker derives the
+		# RNG from the global row index, so chunk boundaries cannot change rows.
+		tasks = []
+		for c in range(n_chunks):
+			start = c * chunk_size
+			end = min(start + chunk_size, N_series)
+			tasks.append((
+				self.config, start, end, seed_material,
+				return_metadata, strict, dtype,
+			))
+
+		bar = _tqdm(
+			total=N_series,
+			desc=desc or f"Generating {N_series:,} series",
+			disable=not show_progress,
+			unit="series",
+			smoothing=0.05,
+		)
+		try:
+			ctx, mp_method = _select_mp_context()
+			maxtasks = _mp_maxtasksperchild(default=16)
+			result_timeout = _mp_result_timeout()
+
+			# Do not launch more processes than there are work units. This matters
+			# for small late-stage splits and reduces forkserver/spawn pressure.
+			effective_workers = max(1, min(int(n_workers), int(n_chunks)))
+
+			with ctx.Pool(
+					processes=effective_workers,
+					maxtasksperchild=maxtasks,
+			) as pool:
+				result_iter = pool.imap_unordered(
+					_worker_generate_chunk, tasks, chunksize=1,
+				)
+				completed_chunks = 0
+				while completed_chunks < n_chunks:
+					try:
+						if result_timeout is None:
+							start, chunk, metas, local_stats = next(result_iter)
+						else:
+							start, chunk, metas, local_stats = result_iter.next(
+								timeout=result_timeout
+							)
+					except _mp.TimeoutError as exc:
+						pool.terminate()
+						raise TimeoutError(
+							f"No multiprocessing chunk finished within "
+							f"{result_timeout:.1f}s. This usually means workers "
+							f"are stuck, oversubscribed, or being OOM-killed. "
+							f"mp_method={mp_method!r}, workers={effective_workers}, "
+							f"chunk_size={chunk_size}, n_chunks={n_chunks}. "
+							f"Try SYNTH_MP_START_METHOD=spawn and/or lower n_workers."
+						) from exc
+
+					completed_chunks += 1
+					end = start + chunk.shape[0]
+					dataset[start:end] = chunk
+					# Aggregate stats
+					stats["n_attempts"] += local_stats["n_attempts"]
+					stats["n_rejected"] += local_stats["n_rejected"]
+					stats["n_dropped"] += local_stats["n_dropped"]
+					for k, v in local_stats["rejection_reasons"].items():
+						stats["rejection_reasons"][k] = \
+							stats["rejection_reasons"].get(k, 0) + v
+					_merge_realized(stats["realized"], local_stats["realized"])
+					# Per-row retry counts (chunked → splice into global)
+					rpr = local_stats["retries_per_row"]
+					stats["retries_per_row"][start:start + len(rpr)] = rpr
+					# Mark valid rows
+					for local_i in local_stats["valid_rows"]:
+						valid_mask[start + local_i] = True
+					# Metadata splice
+					if return_metadata and metas is not None and all_metadata is not None:
+						for j, local_i in enumerate(local_stats["valid_rows"]):
+							all_metadata[start + local_i] = metas[j]
+					bar.update(end - start)
+		finally:
+			bar.close()
+
+		# Compact out dropped rows (non-strict mode)
+		if stats["n_dropped"] > 0:
+			dataset = dataset[valid_mask]
+			if all_metadata is not None:
+				all_metadata = [m for m, v in zip(all_metadata, valid_mask) if v]
+
+		outputs = [dataset]
+		if return_metadata:
+			outputs.append(all_metadata)
+		if return_rejection_stats:
+			outputs.append(stats)
+		if len(outputs) == 1:
+			return outputs[0]
+		return tuple(outputs)
+
+	def _generate_serial(
+			self, N_series, seed_material, return_metadata, strict, return_rejection_stats,
+			dtype, show_progress, desc,
+	):
+		"""Original single-RNG serial path with preallocated output + progress bar.
+
+		Uses the same deterministic per-row RNG construction as parallel workers.
+		"""
+		T = self.T
+		seed_material = tuple(int(x) for x in seed_material)
+		dataset = np.empty((N_series, T), dtype=dtype)
+		all_metadata: Optional[List[Optional[dict]]] = (
+			[None] * N_series if return_metadata else None
+		)
+		valid_mask = np.zeros(N_series, dtype=bool)
+
+		stats = {
+			"n_attempts": 0,
+			"n_rejected": 0,
+			"n_dropped": 0,
+			"realized": _empty_realized_summary(),
+			"retries_per_row": [],
+			"rejection_reasons": {},
+		}
+
+		max_att = self.config.max_retries if (self.config.validation_enabled or self.config.pre_observation_validation_enabled) else 1
+		bar = _tqdm(
+			total=N_series,
+			desc=desc or f"Generating {N_series:,} series",
+			disable=not show_progress,
+			unit="series",
+			smoothing=0.05,
+		)
+		try:
+			for i in range(N_series):
+				rng = _row_rng(seed_material, i)
+				series = None
+				meta: Optional[dict] = None
+				attempts_used = 0
+				for attempt in range(max_att):
+					meta = {}
+					stats["n_attempts"] += 1
+					attempts_used = attempt + 1
+					try:
+						candidate = self._generate_single(rng, meta)
+					except _StructuralGenerationReject as exc:
+						reason = exc.reason
+						stats["n_rejected"] += 1
+						stats["rejection_reasons"][reason] = stats["rejection_reasons"].get(reason, 0) + 1
+						continue
+					ok, reason = self._validate_with_reason(candidate)
+					if ok:
+						series = candidate
+						break
+					stats["n_rejected"] += 1
+					stats["rejection_reasons"][reason] = \
+						stats["rejection_reasons"].get(reason, 0) + 1
+				stats["retries_per_row"].append(attempts_used)
+
+				if series is None:
+					stats["n_dropped"] += 1
+					if strict:
+						raise RuntimeError(
+							f"Failed to generate a valid series after "
+							f"{max_att} retries (series index {i}). "
+							f"Rejection reasons so far: {stats['rejection_reasons']}"
+						)
+					bar.update(1)
+					continue  # skip this series — row stays as garbage, masked out
+				_accumulate_realized(stats["realized"], meta)
+				dataset[i] = series  # implicit dtype cast
+				valid_mask[i] = True
+				if return_metadata and all_metadata is not None:
+					all_metadata[i] = meta if meta is not None else {}
+				bar.update(1)
+		finally:
+			bar.close()
+
+		# Compact dropped rows
+		if stats["n_dropped"] > 0:
+			dataset = dataset[valid_mask]
+			if all_metadata is not None:
+				all_metadata = [m for m, v in zip(all_metadata, valid_mask) if v]
+
+		outputs = [dataset]
+		if return_metadata:
+			outputs.append(all_metadata)
+		if return_rejection_stats:
+			outputs.append(stats)
+		if len(outputs) == 1:
+			return outputs[0]
+		return tuple(outputs)
+
+	# ------------------------------------------------------------------
+	# Public API wrappers (avoid private-method coupling)
+	# ------------------------------------------------------------------
+	def generate_single(
+			self, rng: np.random.Generator, metadata: Optional[dict] = None,
+	) -> np.ndarray:
+		"""Public wrapper around the single-series generation pipeline."""
+		return self._generate_single(rng, metadata)
+
+	def validate(self, series: np.ndarray) -> bool:
+		"""Public wrapper around single-series validation."""
+		return self._validate(series)
+
+	def _validate_pre_observation_structure(
+			self, signal: np.ndarray, metadata: Optional[dict] = None,
+	) -> Tuple[bool, str]:
+		"""Validate latent/structural content before scale and observation noise."""
+		x = np.asarray(_calibration_view(signal, self.config), dtype=float)
+		finite = x[np.isfinite(x)]
+		if finite.size != x.size or finite.size == 0:
+			return False, "preobs_nonfinite"
+		mean = float(np.mean(finite))
+		std = float(np.std(finite))
+		rms = float(np.sqrt(np.mean(np.square(finite))))
+		atol = max(0.0, float(self.config.preobs_near_constant_atol))
+		rtol = max(0.0, float(self.config.preobs_near_constant_rtol))
+		threshold = atol + rtol * (abs(mean) + 1.0)
+		if metadata is not None:
+			metadata["pre_observation_structure"] = {
+				"mean": mean, "std": std, "rms": rms, "near_constant_threshold": threshold,
+			}
+		if std <= threshold:
+			return False, "preobs_near_constant"
+		return True, "ok"
+
+	def _generate_single(
+			self, rng: np.random.Generator, metadata: Optional[dict] = None,
+	) -> np.ndarray:
+		cfg = self.config
+		T = self.T
+		if metadata is not None:
+			metadata["probabilistic_law"] = str(cfg.probabilistic_law)
+			metadata["probabilistic_subtype"] = str(cfg.probabilistic_subtype)
+
+		def _maybe_fm(sig, scope_tag):
+			"""Apply FM if fm_enabled and the current scope matches cfg.fm_scope."""
+			if not cfg.fm_enabled:
+				return sig
+			# Legacy behavior: only warp when seasonality is also on.
+			if cfg.fm_scope == "seasonality_only":
+				return self._fm(sig, T, cfg, rng) if (
+						scope_tag == "post_seasonality" and cfg.seasonality_enabled
+				) else sig
+			if cfg.fm_scope == "pre_trend" and scope_tag == "pre_trend":
+				return self._fm(sig, T, cfg, rng)
+			if cfg.fm_scope == "pre_changepoint" and scope_tag == "pre_changepoint":
+				return self._fm(sig, T, cfg, rng)
+			if cfg.fm_scope == "always" and scope_tag == "post_seasonality":
+				return self._fm(sig, T, cfg, rng)
+			return sig
+
+		# ── Stage 1: Seasonality ──
+		if cfg.canonical_process_type != "none":
+			signal = CanonicalProcessModule()(T, cfg, rng, metadata)
+			seas_meta = {}
+		elif cfg.seasonality_enabled:
+			signal, seas_meta = self._seasonality(T, cfg.C, cfg, rng)
+			if metadata is not None:
+				metadata["seasonality"] = seas_meta
+		else:
+			signal = np.zeros(T)
+			seas_meta = {}
+
+		dominant_period = seas_meta.get("dominant_full", None)
+		if dominant_period is None:
+			dominant_period = seas_meta.get("dominant_partial", None)
+
+		# ── Stage 2a: FM Warp (legacy slot: after seasonality, before latent calendar) ──
+		signal = _maybe_fm(signal, "post_seasonality")
+
+		# ── Stage 3: LatentCalendarLayer ──
+		if cfg.latent_calendar_enabled:
+			# Pass only context-visible seasonal periods so the phase-grammar
+			# layer can optionally create nested latent cycles through neutral
+			# ratio coupling without anchoring to a partial cycle that the
+			# univariate model could not infer from context alone.
+			periods = seas_meta.get("periods_used", []) or []
+			vis_classes = seas_meta.get("visibility_classes", []) or []
+			seasonal_periods = [
+				float(p) for p, vc in zip(periods, vis_classes)
+				if vc == "full"
+			]
+			signal, pfm_meta = self._latent_calendar(
+				signal, T, cfg, rng, C=cfg.C, seasonal_periods=seasonal_periods,
+			)
+			if metadata is not None:
+				metadata["latent_calendar"] = pfm_meta
+
+		# ── Stage 3b: explicit lagged latent driver ──
+		if cfg.lagged_driver_enabled:
+			signal = self._lagged_driver(signal, T, cfg, rng, metadata)
+
+		# ── Stage 4: AM Envelope ──
+		if cfg.am_enabled:
+			envelope = self._am(T, cfg, rng)
+			signal = signal * envelope
+
+		# ── Stage 2b: FM Warp (pre_trend slot — applies when fm_scope="pre_trend") ──
+		signal = _maybe_fm(signal, "pre_trend")
+
+		# ── Stage 5: Trend ──
+		if cfg.trend_enabled:
+			signal = signal + self._trend(T, cfg, rng, metadata)
+
+		# ── Stage 6: Impulse Response ──
+		if cfg.impulse_enabled:
+			signal = self._impulse(signal, T, cfg, rng, metadata)
+
+		# ── Stage 2c: FM Warp (pre_changepoint slot) ──
+		signal = _maybe_fm(signal, "pre_changepoint")
+
+		# ── Stage 7: Changepoint / Regime ──
+		noise_var_mult = None
+		if cfg.changepoint_enabled:
+			signal, noise_var_mult = self._changepoint(signal, T, cfg, rng, metadata)
+
+		# ── Stage 8: AR/GARCH Residuals ──
+		if cfg.ar_residual_enabled:
+			signal_std = np.nanstd(_calibration_view(signal, cfg)) + 1e-12
+			ar_resid = self._ar_residual(T, signal_std, cfg, rng, metadata, dominant_period)
+			signal = signal + ar_resid
+
+		# ── Stage 9: Long-Range Dependence ──
+		lrd_vol_mult = None
+		if cfg.long_range_enabled:
+			signal_std = np.nanstd(_calibration_view(signal, cfg)) + 1e-12
+			lrd_level, lrd_vol = self._lrd(T, signal_std, cfg, rng, metadata)
+			signal = signal + lrd_level
+			lrd_vol_mult = lrd_vol
+
+		# ── Stage 10: Intermittency ──
+		props = SignalProperties()
+
+		if cfg.intermittency_enabled:
+			signal = self._intermittency(signal, T, cfg, rng, metadata)
+
+			int_mode = metadata.get("intermittency_mode", "none") if metadata \
+				else cfg.intermittency_mode
+			if int_mode in ("discrete_counts", "zip", "zinb"):
+				props.non_negative = True
+				props.integer_valued = True
+				props.sparse = (int_mode in ("zip", "zinb"))
+			elif int_mode == "croston":
+				props.non_negative = True
+				props.sparse = True
+			elif int_mode in ("hawkes_continuous", "self_correcting"):
+				props.non_negative = True
+				props.sparse = True
+			elif int_mode == "sparse_continuous":
+				props.sparse = True
+
+		if cfg.pre_observation_validation_enabled:
+			ok_pre, reason_pre = self._validate_pre_observation_structure(signal, metadata)
+			if not ok_pre:
+				raise _StructuralGenerationReject(reason_pre)
+
+		if metadata is not None:
+			metadata["signal_std_pre_obs"] = float(np.nanstd(signal))
+
+		# ── Stage 11: Scale / Offset (semantic-safe — respects props) ──
+		if cfg.scale_offset_enabled:
+			signal = self._scale_offset(signal, cfg, rng, metadata, props=props)
+			# No post-hoc property-clearing needed: ScaleOffsetModule now
+			# restricts the affine transform so that integer_valued and
+			# non_negative are preserved by construction for those branches.
+
+		# ── HDR detection ──
+		# Flag rows with extreme dynamic range so the observation layer
+		# uses log quantization and skips hard percentile clipping.
+		if cfg.hdr_detection_enabled:
+			finite = _finite_calibration_view(signal, cfg)
+			if len(finite) > 0:
+				max_abs = float(np.max(np.abs(finite)))
+				sig_std = float(np.std(finite)) + 1e-12
+				if sig_std > 0 and (max_abs / sig_std) > cfg.hdr_ratio_threshold:
+					props.high_dynamic_range = True
+				# Also flag signals whose raw magnitude spans many decades
+				nonzero_abs = np.abs(finite[finite != 0])
+				if len(nonzero_abs) > 10:
+					dyn_range = nonzero_abs.max() / (nonzero_abs.min() + 1e-30)
+					if dyn_range > cfg.hdr_ratio_threshold:
+						props.high_dynamic_range = True
+
+		if metadata is not None:
+			metadata["props_final"] = {
+				"non_negative": bool(props.non_negative),
+				"integer_valued": bool(props.integer_valued),
+				"bounded": bool(props.bounded),
+				"sparse": bool(props.sparse),
+				"high_dynamic_range": bool(props.high_dynamic_range),
+			}
+
+		# ── Stage 12: Observation Layer ──
+		structural_zero_mask = None
+		zero_policy = str(getattr(cfg, "obs_structural_zero_policy", "measured"))
+		if bool(getattr(cfg, "obs_preserve_structural_zeros", False)):
+			zero_policy = "exact"
+		structural_zero_intended = bool(
+			cfg.latent_calendar_enabled and (
+				float(getattr(cfg, "schedule_zero_symbol_prob", 0.0)) > 0.0
+				or getattr(cfg, "schedule_slot_active_frac_range", None) is not None
+			)
+		)
+		if structural_zero_intended:
+			pre_observation_zero_mask = np.asarray(signal == 0.0, dtype=bool)
+			if metadata is not None:
+				metadata["structural_zero_pre_obs_count"] = int(pre_observation_zero_mask.sum())
+				metadata["structural_zero_policy"] = zero_policy
+				metadata["structural_zero_pre_obs_fraction"] = float(pre_observation_zero_mask.mean())
+			if zero_policy in {"exact", "censored"}:
+				structural_zero_mask = pre_observation_zero_mask
+
+		if cfg.observation_enabled:
+			signal = self._observation(
+				signal, T, cfg, rng, noise_var_mult, lrd_vol_mult, metadata,
+				props=props,
+			)
+			if structural_zero_mask is not None and np.any(structural_zero_mask):
+				signal = np.asarray(signal).copy()
+				if zero_policy == "exact":
+					signal[structural_zero_mask] = 0.0
+				else:
+					signal[structural_zero_mask] = np.maximum(signal[structural_zero_mask], 0.0)
+				if metadata is not None:
+					metadata["structural_zeros_reimposed_post_obs"] = int(structural_zero_mask.sum())
+
+		if metadata is not None:
+			finite_mask = np.isfinite(signal)
+			if finite_mask.any():
+				valid = signal[finite_mask]
+				metadata["signal_range_post_obs"] = (float(valid.min()), float(valid.max()))
+			else:
+				metadata["signal_range_post_obs"] = (float("nan"), float("nan"))
+			metadata["nan_fraction"] = float(np.isnan(signal).mean())
+
+		return signal
+
+	def _validate(self, series: np.ndarray) -> bool:
+		"""Backward-compatible validation wrapper."""
+		return self._validate_with_reason(series)[0]
+
+	def _validate_with_reason(self, series: np.ndarray) -> Tuple[bool, str]:
+		"""Validation that returns a reason string for bookkeeping."""
+		if not self.config.validation_enabled:
+			return True, "disabled"
+
+		finite = series[np.isfinite(series)]
+
+		nan_frac = 1.0 - len(finite) / len(series)
+		if nan_frac > self.config.val_nan_fraction_max:
+			return False, "nan_fraction"
+
+		if len(finite) == 0:
+			return False, "all_nonfinite"
+
+		if np.any(np.isinf(series)):
+			return False, "inf"
+
+		context_finite = _finite_calibration_view(series, self.config)
+		if self.config.val_near_constant_enabled and len(context_finite) > 1:
+			std = float(np.std(context_finite))
+			mean_abs = abs(float(np.mean(context_finite)))
+			threshold = max(0.0, float(self.config.val_near_constant_atol)) + \
+				max(0.0, float(self.config.val_near_constant_rtol)) * (mean_abs + 1.0)
+			if std <= threshold:
+				return False, "context_near_constant"
+
+		abs_finite = np.abs(finite)
+		max_abs = float(np.max(abs_finite))
+		if max_abs > self.config.val_max_abs:
+			return False, "max_abs"
+
+		std = float(np.std(finite))
+		if std > self.config.val_std_max:
+			return False, "std_max"
+
+		if std > 1e-12 and max_abs / std > self.config.val_max_to_std_ratio_max:
+			return False, "max_to_std_ratio"
+
+		return True, "ok"
