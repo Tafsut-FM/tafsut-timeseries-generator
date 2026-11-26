@@ -12,11 +12,9 @@ available for your platform. The generator runs on CPU. Installation pulls
 NumPy 2.3.5 and SciPy 1.16.3 and uses setuptools 80.9.0 in an isolated
 build environment.
 
-Replace `REPOSITORY` with the URL or filesystem path of this repository.
-
 ```sh
-git clone REPOSITORY tafsut-generator
-cd tafsut-generator
+git clone https://github.com/Tafsut-FM/tafsut-timeseries-generator.git
+cd tafsut-timeseries-generator
 python -m venv .venv
 ```
 
@@ -165,3 +163,7 @@ values were finite. The array file was 1,245,312 bytes with SHA-256
 
 Run `python -m unittest discover -s tests -v` in the installed environment to
 check the output contract, worker-count reproducibility, and online buffer lifecycle.
+
+## License
+
+Released under the [MIT License](LICENSE).
