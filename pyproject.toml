@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools==80.9.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tafsut-generator"
+version = "0.1.0"
+description = "Online synthetic time-series generator for Tafsut"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.11,<3.15"
+dependencies = [
+    "numpy==2.3.5",
+    "scipy==1.16.3",
+]
+
+[project.scripts]
+tafsut-generate = "tafsut_generator.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+tafsut_generator = ["default.json"]
