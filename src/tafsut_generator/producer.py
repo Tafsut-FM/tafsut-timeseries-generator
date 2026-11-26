@@ -91,9 +91,14 @@ def _produce_locked(root, components, options, configuration, signature):
                 or state.get("config_signature_sha256") != signature):
             raise ValueError("Buffer configuration differs. Choose a new output directory.")
     else:
-        others = set(path.name for path in root.iterdir()) - {".producer.lock"}
+        # A terminated first write can leave an unpublished state file behind.
+        starting_files = {path.name for path in root.glob(".buffer_state.json.*.tmp")
+                          if path.is_file()}
+        others = {path.name for path in root.iterdir()} - starting_files - {".producer.lock"}
         if others:
             raise ValueError(f"Choose an empty output directory: {root}")
+        for name in starting_files:
+            (root / name).unlink()
 
     ready = ready_batches(root)
     if any(batch["config_signature_sha256"] != signature for batch in ready):

@@ -45,7 +45,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--context", type=_positive, default=1024, help="Context length")
     parser.add_argument("--horizon", type=_positive, default=128, help="Forecast horizon")
     parser.add_argument("--windows", type=_positive, default=2, help="Windows per series")
-    parser.add_argument("--stride", type=_positive, help="Window step (default: horizon // 2)")
+    parser.add_argument("--stride", type=_positive,
+                        help="Window step (horizon // 2 when omitted)")
     parser.add_argument("--seed", type=_nonnegative, default=42, help="Root RNG seed")
     parser.add_argument("--dtype", choices=("float32", "float64"), default="float32",
                         help="Output array precision")
@@ -72,8 +73,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.buffer_depth < 2:
             parser.error("--buffer-depth must be at least 2")
         options = RunOptions(
-            geometry, args.rows, args.dtype, args.seed, args.workers,
-            args.chunk_size, args.timeout, args.batches, args.buffer_depth, args.poll_seconds,
+            geometry=geometry, rows=args.rows, dtype=args.dtype, seed=args.seed,
+            workers=args.workers, chunk_size=args.chunk_size, timeout=args.timeout,
+            batches=args.batches, buffer_depth=args.buffer_depth, poll_seconds=args.poll_seconds,
         )
         produce(args.output_dir, args.config, options)
     except KeyboardInterrupt:

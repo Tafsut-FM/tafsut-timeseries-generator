@@ -1891,7 +1891,9 @@ def _causal_bounded_state(
 
 
 def _weighted_choice(weights: Dict[str, float], rng: np.random.Generator) -> str:
-	cache_key = tuple(sorted(weights.items()))
+	# The RNG draws an index, so cache entries must preserve key order.
+	# Otherwise the first component to use these weights can change later draws.
+	cache_key = tuple(weights.items())
 	cached = _WC_CACHE.get(cache_key)
 	if cached is not None:
 		keys, probs = cached

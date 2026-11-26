@@ -20,7 +20,7 @@ cd tafsut-generator
 python -m venv .venv
 ```
 
-On Linux or macOS:
+### Linux or macOS
 
 ```sh
 source .venv/bin/activate
@@ -29,7 +29,7 @@ python -m pip check
 tafsut-generate
 ```
 
-On Windows PowerShell:
+### Windows PowerShell
 
 ```powershell
 .\.venv\Scripts\python.exe -m pip install .
@@ -128,8 +128,8 @@ tafsut-generate --output-dir training-buffer --batches 0 --rows 4096 --workers 4
 The producer atomically publishes each ready manifest after writing its data
 file. Import `ready_batches(directory)` from `tafsut_generator.buffer` to get ready
 manifests in generation order. Resolve each manifest's `path` relative to the
-buffer directory. When switching to a new batch, close recordings or memory
-maps of older files and call `acknowledge(directory, generation_id)` from the
+buffer directory. When switching to a new batch, close any open handles and
+memory maps of older files and call `acknowledge(directory, generation_id)` from the
 same module. The producer can then reclaim all batches older than the
 acknowledged generation. It waits when all ready slots are occupied.
 
@@ -151,5 +151,6 @@ measurements vary by run. Numerical results may differ across platforms.
 The preset uses the resolved settings from the report's archived
 `unified-synthetic-32k-report-20261010/bank16384` validation recipe. The signal
 core comes from Tafsut development commit
-`5ec8abc4ef37d89dae383b6652461eddb8bb3c6a`. The quick start uses smaller
+`5ec8abc4ef37d89dae383b6652461eddb8bb3c6a`, with a weighted-choice cache fix
+that preserves categorical order across workers. The quick start uses smaller
 window geometry and a separate seed from the report's validation bank.
