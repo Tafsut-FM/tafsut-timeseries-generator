@@ -1,0 +1,155 @@
+# Tafsut online synthetic generator
+
+Generate univariate synthetic time series on demand for forecasting research.
+The default preset uses the 24-component **counts-and-artifacts** mixture
+described in the Tafsut technical report, including the five canonical
+processes at a combined weight of 5%.
+
+## Install
+
+Use Git and a 64-bit Python 3.11–3.14 environment with NumPy and SciPy wheels
+available for your platform. The generator runs on CPU. Installation pulls
+NumPy 2.3.5 and SciPy 1.16.3 and uses setuptools 80.9.0 in an isolated
+build environment.
+
+Replace `REPOSITORY` with the URL or filesystem path of this repository.
+
+```sh
+git clone REPOSITORY tafsut-generator
+cd tafsut-generator
+python -m venv .venv
+```
+
+On Linux or macOS:
+
+```sh
+source .venv/bin/activate
+python -m pip install .
+python -m pip check
+tafsut-generate
+```
+
+On Windows PowerShell:
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install .
+.\.venv\Scripts\python.exe -m pip check
+.\.venv\Scripts\tafsut-generate.exe
+```
+
+`python -m tafsut_generator` is equivalent to the installed command when
+run with the environment's Python executable.
+
+## Default output
+
+The command produces one batch of **256 × 1,216** values in `float32`. Each row
+is a synthetic trajectory with a 1,024-step context, a 128-step horizon, and
+space for a second window shifted by 64 steps. Each of the 24 components
+contributes rows to the batch.
+
+| File under `tafsut-buffer/` | Contents |
+| --- | --- |
+| `data/batch_000000.npy` | Two-dimensional NumPy array of trajectories |
+| `ready/batch_000000.json` | Array path, shape, dtype, size, generation ID, seed, and component weights and row counts |
+| `buffer_state.json` | Resolved preset, runtime versions, buffer configuration signature, and final status `complete` |
+
+Load the array and extract the first context and its forecast target.
+
+```python
+import numpy as np
+
+series = np.load("tafsut-buffer/data/batch_000000.npy", allow_pickle=False)
+context = series[:, :1024]
+target = series[:, 1024:1152]
+observed = np.isfinite(series)
+```
+
+Positive infinity marks missing observations. Zero is a valid observation.
+For window index `i`, the context begins at `i * stride` and the target begins
+`C` steps later. The row width is `C + H + (windows - 1) * stride`.
+
+## Configure a run
+
+Run `tafsut-generate --help` for all options. Choose an empty output directory
+when changing the mixture, geometry, row count, seed, dtype, or runtime.
+
+| Options | Meaning and defaults |
+| --- | --- |
+| `--context`, `--horizon`, `--windows`, `--stride` | Context 1024, horizon 128, two windows, stride equal to half the horizon rounded down |
+| `--rows`, `--dtype`, `--seed` | 256 trajectories per batch, `float32`, seed 42 |
+| `--config`, `--export-preset` | Load a versioned mixture JSON file or copy the bundled preset to a new file for editing |
+| `--workers`, `--chunk-size`, `--timeout` | One CPU worker, up to 64 rows per task, 1,800-second parallel chunk timeout |
+| `--output-dir`, `--batches`, `--buffer-depth`, `--poll-seconds` | Output in `tafsut-buffer`, one total batch, two ready-batch slots, one-second polling when full |
+
+To change component weights or settings, export the preset and edit the JSON.
+
+```sh
+tafsut-generate --export-preset mixture.json
+tafsut-generate --config mixture.json --output-dir custom-buffer --context 2048 --horizon 256 --rows 1000 --workers 4
+```
+
+A version 1 preset has a `name`, a shared `base` object, and an ordered
+`components` array. Each entry has a unique `name`, a nonnegative `weight`, and
+an optional `config` object. Component values override the corresponding
+shared values, including entire nested mappings. Other settings use the
+dataclass defaults in [`GeneratorConfig`](src/tafsut_generator/core.py).
+Weights are relative. A zero weight disables that entry. The producer allocates
+rows by largest remainder, breaking ties in preset order. Small batches can
+allocate zero rows to low-weight components.
+
+Add components by combining generator settings in a new entry, or set
+`"sampler": "my_package.samplers:sample"` to use a function from a package you
+install in the same environment. The producer imports the function from the
+preset, so use presets and sampler packages from sources you trust.
+
+```python
+import numpy as np
+from tafsut_generator.core import GeneratorConfig
+
+def sample(config: GeneratorConfig, rng: np.random.Generator) -> np.ndarray:
+    steps = np.arange(config.total_length)
+    phase = rng.uniform(0, 2 * np.pi)
+    return np.sin(2 * np.pi * steps / 24 + phase) + rng.normal(0, 0.1, steps.size)
+```
+
+The sampler accepts a `GeneratorConfig` and a per-row NumPy RNG and returns a
+one-dimensional real array of length `config.total_length`. Use `np.nan` for
+missing values. Make the function importable at module level for
+multiprocessing and use the supplied RNG for reproducibility.
+
+## Stream batches
+
+Use one producer and one consumer per buffer directory on a local filesystem.
+
+```sh
+tafsut-generate --output-dir training-buffer --batches 0 --rows 4096 --workers 4
+```
+
+The producer atomically publishes each ready manifest after writing its data
+file. Import `ready_batches(directory)` from `tafsut_generator.buffer` to get ready
+manifests in generation order. Resolve each manifest's `path` relative to the
+buffer directory. When switching to a new batch, close recordings or memory
+maps of older files and call `acknowledge(directory, generation_id)` from the
+same module. The producer can then reclaim all batches older than the
+acknowledged generation. It waits when all ready slots are occupied.
+
+Create a file named `STOP` in the buffer directory to stop between batches.
+Remove that file before resuming. Reuse the same configuration to resume at the
+next generation. A positive `--batches` value is the cumulative generation
+limit, so increase it to append on restart. Without a consumer, keep this limit
+within the available ready slots.
+
+## Reproduce the default
+
+Use the versions pinned above in a fresh environment. The default seed is
+`42` and the first generation ID is `0`. NumPy's `SeedSequence` derives
+separate streams for shuffling and for each component in preset order. Each
+row uses its component-local index. Worker count and task size can change
+without changing the array in the same environment. JSON timestamps and timing
+measurements vary by run. Numerical results may differ across platforms.
+
+The preset uses the resolved settings from the report's archived
+`unified-synthetic-32k-report-20261010/bank16384` validation recipe. The signal
+core comes from Tafsut development commit
+`5ec8abc4ef37d89dae383b6652461eddb8bb3c6a`. The quick start uses smaller
+window geometry and a separate seed from the report's validation bank.
