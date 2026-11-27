@@ -141,8 +141,8 @@ reusable curves for seasonality, calendars, and impulses.
 
 Use one producer and one consumer per buffer directory on a local filesystem.
 
-[![The producer fills a two-slot buffer and waits at capacity. The consumer acknowledges the next batch, so the producer can reclaim the older batch and refill the buffer.](docs/streaming-flow-light.svg#gh-light-mode-only)](docs/streaming-flow-light.svg#gh-light-mode-only)
-[![The producer fills a two-slot buffer and waits at capacity. The consumer acknowledges the next batch, so the producer can reclaim the older batch and refill the buffer.](docs/streaming-flow-dark.svg#gh-dark-mode-only)](docs/streaming-flow-dark.svg#gh-dark-mode-only)
+[![The consumer replays its active batch while the next batch is pending. Acknowledging a newer batch lets the producer reclaim the older batch and refill the buffer.](docs/streaming-flow-light.svg#gh-light-mode-only)](docs/streaming-flow-light.svg#gh-light-mode-only)
+[![The consumer replays its active batch while the next batch is pending. Acknowledging a newer batch lets the producer reclaim the older batch and refill the buffer.](docs/streaming-flow-dark.svg#gh-dark-mode-only)](docs/streaming-flow-dark.svg#gh-dark-mode-only)
 
 ```sh
 tafsut-generate --output-dir training-buffer --batches 0 --rows 4096 --workers 4
@@ -151,7 +151,11 @@ tafsut-generate --output-dir training-buffer --batches 0 --rows 4096 --workers 4
 The producer atomically publishes each ready manifest after writing its data
 file. Import `ready_batches(directory)` from `tafsut_generator.buffer` to get ready
 manifests in generation order. Resolve each manifest's `path` relative to the
-buffer directory. When switching to a new batch, close any open handles and
+buffer directory. After a pass, call `ready_batches(directory)` again. If no
+newer generation is ready, start another pass over the active array. The
+producer retains that generation until you acknowledge a newer one.
+
+When switching to a new batch, close any open handles and
 memory maps of older files and call `acknowledge(directory, generation_id)` from the
 same module. The producer can then reclaim all batches older than the
 acknowledged generation. It waits when all ready slots are occupied.
