@@ -181,6 +181,20 @@ measurements vary by run. Numerical results may differ across platforms.
 Run `python -m unittest discover -s tests -v` in the installed environment to
 check the output contract, worker-count reproducibility, and online buffer lifecycle.
 
+## Synthetic-only forecasting results
+
+The Tafsut technical report compares Tafsut-Synth, a forecaster trained on
+series from this generator, with other synthetically trained models on
+GIFT-Eval and FEV-Bench. At a shared 8K history cap, Tafsut-Synth reduces
+normalized MASE relative to Chronos-2 Synth by 2.65% on GIFT-Eval and 1.53%
+on FEV-Bench.
+
+[![Synthetic-only forecasting results on GIFT-Eval and FEV-Bench. The four panels compare Tafsut-Synth at 8K and 32K with Chronos-2 Synth, TabPFN-TS, and TempoPFN.](docs/synthetic-only-forecasting.png)](docs/synthetic-only-forecasting.png)
+
+Scores are geometric means of task error ratios relative to Seasonal Naive.
+Lower is better. The axes are cropped. Dashed TabPFN-TS bars on FEV-Bench
+show its published run with known-future covariates.
+
 ## License
 
 Released under the [MIT License](LICENSE).
