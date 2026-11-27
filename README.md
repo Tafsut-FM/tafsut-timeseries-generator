@@ -5,6 +5,8 @@ The default [counts-and-artifacts preset](src/tafsut_generator/default.json)
 contains the 24-component mixture described in the Tafsut technical report,
 including the five canonical processes at a combined weight of 5%.
 
+<img src="docs/generator-composition.svg" width="800" alt="One Tafsut series is built by repeating a shape, gating it with a latent calendar, adding a trend, and applying measurement noise and missingness. The observed series is split into context and target windows.">
+
 ## Install
 
 Use Git and a 64-bit Python 3.11–3.14 environment with NumPy and SciPy wheels
