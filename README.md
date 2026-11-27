@@ -141,6 +141,9 @@ reusable curves for seasonality, calendars, and impulses.
 
 Use one producer and one consumer per buffer directory on a local filesystem.
 
+[![The producer fills a two-slot buffer and waits at capacity. The consumer acknowledges the next batch, so the producer can reclaim the older batch and refill the buffer.](docs/streaming-flow-light.svg#gh-light-mode-only)](docs/streaming-flow-light.svg#gh-light-mode-only)
+[![The producer fills a two-slot buffer and waits at capacity. The consumer acknowledges the next batch, so the producer can reclaim the older batch and refill the buffer.](docs/streaming-flow-dark.svg#gh-dark-mode-only)](docs/streaming-flow-dark.svg#gh-dark-mode-only)
+
 ```sh
 tafsut-generate --output-dir training-buffer --batches 0 --rows 4096 --workers 4
 ```
