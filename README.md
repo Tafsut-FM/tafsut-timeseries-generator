@@ -146,12 +146,6 @@ row uses its component-local index. Worker count and task size can change
 without changing the array in the same environment. JSON timestamps and timing
 measurements vary by run. Numerical results may differ across platforms.
 
-On 2026-11-26, the Windows x64 quick start passed on CPython 3.14.0 with
-pip 25.2, setuptools 80.9.0, NumPy 2.3.5, and SciPy 1.16.3. With seed `42`
-and generation ID `0`, all 24 components contributed rows and all 311,296
-values were finite. The array file was 1,245,312 bytes with SHA-256
-`4a31deb4979f389ebe57b101383e8ba5f8a516e87b262d4da329ce45f1b85846`.
-
 Run `python -m unittest discover -s tests -v` in the installed environment to
 check the output contract, worker-count reproducibility, and online buffer lifecycle.
 
