@@ -9,12 +9,36 @@ from dataclasses import asdict, dataclass
 from importlib.metadata import version
 from pathlib import Path
 
-from . import core
+from ._runtime import _HAS_NUMBA
 from .batch import write_batch
 from .buffer import (
     PROTOCOL_VERSION, atomic_write_json, producer_lock, read_json, ready_batches, utc_now,
 )
 from .config import Geometry, load_preset
+
+
+# This pair identifies the byte-equivalent modular implementation and the
+# published single-file core. Recognizing the pair preserves existing buffer
+# signatures. Source changes outside this pair get their own signature.
+_LEGACY_CORE_SHA256 = "5c426bf09643a633bb9e2e65d09d586803bd7eec01eba38936cd85283ff24af7"
+_COMPATIBLE_SOURCE_SHA256 = "fb8048b128c83d24ba4090dced3296c248e3cfb8247b2a88cf9a049fdf75c9d3"
+
+
+def _generation_source_sha256() -> str:
+    package = Path(__file__).resolve().parent
+    paths = [
+        *(package / name for name in (
+            "_runtime.py", "_sampling.py", "batch.py", "config.py", "generator.py", "settings.py",
+        )),
+        *sorted((package / "models").glob("*.py")),
+    ]
+    digest = hashlib.sha256()
+    for path in paths:
+        digest.update(path.relative_to(package).as_posix().encode())
+        digest.update(b"\0")
+        source = path.read_text(encoding="utf-8").encode("utf-8")
+        digest.update(hashlib.sha256(source).digest())
+    return digest.hexdigest()
 
 
 @dataclass(frozen=True)
@@ -63,8 +87,9 @@ def produce(root: Path, preset_path: Path | None, options: RunOptions) -> None:
         "scipy": version("scipy"),
         "system": platform.system(),
         "architecture": platform.machine(),
-        "numba": version("numba") if core._HAS_NUMBA else None,
+        "numba": version("numba") if _HAS_NUMBA else None,
     }
+    source_sha256 = _generation_source_sha256()
     configuration = {
         "preset": preset,
         "geometry": asdict(options.geometry),
@@ -73,17 +98,20 @@ def produce(root: Path, preset_path: Path | None, options: RunOptions) -> None:
         "dtype": options.dtype,
         "seed": options.seed,
         "runtime": runtime,
-        "core_sha256": hashlib.sha256(Path(core.__file__).read_bytes()).hexdigest(),
     }
+    if source_sha256 == _COMPATIBLE_SOURCE_SHA256:
+        configuration["core_sha256"] = _LEGACY_CORE_SHA256
+    else:
+        configuration["generator_source_sha256"] = source_sha256
     # Mapping order affects the generator's categorical choices and row allocation.
     signature = hashlib.sha256(json.dumps(configuration, allow_nan=False).encode()).hexdigest()
     root = root.expanduser().resolve()
     root.mkdir(parents=True, exist_ok=True)
     with producer_lock(root):
-        _produce_locked(root, components, options, configuration, signature)
+        _produce_locked(root, components, options, configuration, signature, source_sha256)
 
 
-def _produce_locked(root, components, options, configuration, signature):
+def _produce_locked(root, components, options, configuration, signature, source_sha256):
     state_path = root / "buffer_state.json"
     state = read_json(state_path) if state_path.is_file() else {}
     if state:
@@ -112,6 +140,7 @@ def _produce_locked(root, components, options, configuration, signature):
         "protocol_version": PROTOCOL_VERSION,
         "config_signature_sha256": signature,
         "resolved_experiment": configuration,
+        "generator_source_sha256": source_sha256,
         "workers": options.workers,
         "chunk_size": options.chunk_size,
         "buffer_depth": options.buffer_depth,

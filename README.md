@@ -90,7 +90,7 @@ A version 1 preset has a `name`, a shared `base` object, and an ordered
 `components` array. Each entry has a unique `name`, a nonnegative `weight`, and
 an optional `config` object. Component values override the corresponding
 shared values, including entire nested mappings. Other settings use the
-dataclass defaults in [`GeneratorConfig`](src/tafsut_generator/core.py).
+dataclass defaults in [`GeneratorConfig`](src/tafsut_generator/settings.py).
 Weights are relative. A zero weight disables that entry. The producer allocates
 rows by largest remainder, breaking ties in preset order. Small batches can
 allocate zero rows to low-weight components.
@@ -102,7 +102,7 @@ preset, so use presets and sampler packages from sources you trust.
 
 ```python
 import numpy as np
-from tafsut_generator.core import GeneratorConfig
+from tafsut_generator.settings import GeneratorConfig
 
 def sample(config: GeneratorConfig, rng: np.random.Generator) -> np.ndarray:
     steps = np.arange(config.total_length)
@@ -114,6 +114,25 @@ The sampler accepts a `GeneratorConfig` and a per-row NumPy RNG and returns a
 one-dimensional real array of length `config.total_length`. Use `np.nan` for
 missing values. Make the function importable at module level for
 multiprocessing and use the supplied RNG for reproducibility.
+
+## Generator architecture
+
+The preset selects a component configuration for each row. The
+[`SyntheticTimeSeriesGenerator`](src/tafsut_generator/generator.py) builds the
+row by passing a signal, its metadata, and the row's random number generator
+through the enabled models. Each model has its own implementation and can be
+called directly from Python.
+
+| Stage | White-box models |
+| --- | --- |
+| Carrier | [Multiscale seasonality](src/tafsut_generator/models/seasonality.py) starts from periodic shapes. [Canonical processes](src/tafsut_generator/models/canonical.py) provide an alternative starting signal, including pulses, counters, and renewal events. |
+| Calendar and delayed response | [Latent calendars](src/tafsut_generator/models/calendar.py) mix recurring [templates](src/tafsut_generator/models/calendar_templates.py). The [lagged driver](src/tafsut_generator/models/lagged.py) adds delayed responses. |
+| Modulation and trend | [Amplitude modulation](src/tafsut_generator/models/modulation.py) scales the signal before the [trend](src/tafsut_generator/models/trend.py) is added. Frequency modulation can warp the time axis after the carrier, before the trend, or before changepoints. |
+| Events and residual dynamics | [Impulses and changepoints](src/tafsut_generator/models/events.py) introduce shocks and structural changes. [Residual models](src/tafsut_generator/models/residuals.py) add autoregression, volatility, and long memory. |
+| Activity and observations | [Intermittency](src/tafsut_generator/models/intermittency.py) introduces sparse activity and counts. [Scaling and observation](src/tafsut_generator/models/observation.py) apply affine transforms, measurement noise, and recording effects. |
+
+The [atomic shape generator](src/tafsut_generator/models/atomic.py) supplies
+reusable curves for seasonality, calendars, and impulses.
 
 ## Stream batches
 
