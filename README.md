@@ -5,7 +5,11 @@ The default [counts-and-artifacts preset](src/tafsut_generator/default.json)
 contains the 24-component mixture described in the Tafsut technical report,
 including the five canonical processes at a combined weight of 5%.
 
-<img src="docs/generator-composition.svg" width="800" alt="One Tafsut series is built by repeating a shape, gating it with a latent calendar, adding a trend, and applying measurement noise and missingness. The observed series is split into context and target windows.">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/generator-flow-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/generator-flow-light.svg">
+  <img src="docs/generator-flow-light.svg" alt="Tafsut samples from a weighted preset of 24 components. The generator highlights the models used for each sample and draws 16 numbered output series as they are generated.">
+</picture>
 
 ## Install
 
