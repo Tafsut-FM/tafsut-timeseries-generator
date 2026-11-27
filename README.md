@@ -1,9 +1,9 @@
 # Tafsut online synthetic generator
 
 Generate univariate synthetic time series on demand for forecasting research.
-The default preset uses the 24-component **counts-and-artifacts** mixture
-described in the Tafsut technical report, including the five canonical
-processes at a combined weight of 5%.
+The default [counts-and-artifacts preset](src/tafsut_generator/default.json)
+contains the 24-component mixture described in the Tafsut technical report,
+including the five canonical processes at a combined weight of 5%.
 
 ## Install
 
@@ -145,13 +145,6 @@ separate streams for shuffling and for each component in preset order. Each
 row uses its component-local index. Worker count and task size can change
 without changing the array in the same environment. JSON timestamps and timing
 measurements vary by run. Numerical results may differ across platforms.
-
-The preset uses the resolved settings from the report's archived
-`unified-synthetic-32k-report-20261010/bank16384` validation recipe. The signal
-core comes from Tafsut development commit
-`5ec8abc4ef37d89dae383b6652461eddb8bb3c6a`, with a weighted-choice cache fix
-that preserves categorical order across workers. The quick start uses smaller
-window geometry and a separate seed from the report's validation bank.
 
 ### Clean-checkout verification
 
