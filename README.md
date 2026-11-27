@@ -141,8 +141,8 @@ reusable curves for seasonality, calendars, and impulses.
 
 Use one producer and one consumer per buffer directory on a local filesystem.
 
-[![The consumer replays its active batch while the next batch is pending. Acknowledging a newer batch lets the producer reclaim the older batch and refill the buffer.](docs/streaming-flow-light.svg#gh-light-mode-only)](docs/streaming-flow-light.svg#gh-light-mode-only)
-[![The consumer replays its active batch while the next batch is pending. Acknowledging a newer batch lets the producer reclaim the older batch and refill the buffer.](docs/streaming-flow-dark.svg#gh-dark-mode-only)](docs/streaming-flow-dark.svg#gh-dark-mode-only)
+[![A two-slot buffer fills and refills as the consumer advances. The active batch ages during replay and becomes fresher when the consumer switches to a newer batch.](docs/streaming-flow-light.svg#gh-light-mode-only)](docs/streaming-flow-light.svg#gh-light-mode-only)
+[![A two-slot buffer fills and refills as the consumer advances. The active batch ages during replay and becomes fresher when the consumer switches to a newer batch.](docs/streaming-flow-dark.svg#gh-dark-mode-only)](docs/streaming-flow-dark.svg#gh-dark-mode-only)
 
 ```sh
 tafsut-generate --output-dir training-buffer --batches 0 --rows 4096 --workers 4
@@ -154,6 +154,8 @@ manifests in generation order. Resolve each manifest's `path` relative to the
 buffer directory. After a pass, call `ready_batches(directory)` again. If no
 newer generation is ready, start another pass over the active array. The
 producer retains that generation until you acknowledge a newer one.
+The freshness curve shows the active batch's age since publication on the
+illustrated timeline.
 
 When switching to a new batch, close any open handles and
 memory maps of older files and call `acknowledge(directory, generation_id)` from the
