@@ -6,8 +6,9 @@ from fractions import Fraction
 from itertools import accumulate
 from pathlib import Path
 
-from . import core
+from ._sampling import _row_rng
 from .config import Component
+from .generator import _worker_generate_chunk
 
 import numpy as np
 
@@ -28,7 +29,7 @@ def _allocate_rows(total: int, components: list[Component]) -> tuple[list[int], 
 def _generate_chunk(task: tuple) -> tuple[int, int, np.ndarray, int]:
     index, start, end, component, seed = task
     if component.sampler is None:
-        _, values, _, stats = core._worker_generate_chunk(
+        _, values, _, stats = _worker_generate_chunk(
             (component.config, start, end, seed, False, True, np.float64)
         )
         return index, start, values, stats["n_rejected"]
@@ -36,7 +37,7 @@ def _generate_chunk(task: tuple) -> tuple[int, int, np.ndarray, int]:
     width = component.config.total_length
     values = np.empty((end - start, width), dtype=np.float64)
     for row in range(start, end):
-        series = np.asarray(component.sampler(component.config, core._row_rng(seed, row)))
+        series = np.asarray(component.sampler(component.config, _row_rng(seed, row)))
         if series.shape != (width,) or series.dtype.kind not in "buif":
             raise ValueError(f"{component.name}: sampler must return {width} real values per row")
         if not np.isfinite(series).any():

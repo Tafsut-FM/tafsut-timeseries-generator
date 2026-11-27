@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from importlib.resources import files
 from pathlib import Path
 
-from .core import GeneratorConfig
+from .settings import GeneratorConfig
 
 
 @dataclass(frozen=True)
