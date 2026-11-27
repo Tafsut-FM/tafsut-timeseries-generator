@@ -8,7 +8,7 @@ including the five canonical processes at a combined weight of 5%.
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/generator-flow-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="docs/generator-flow-light.svg">
-  <img src="docs/generator-flow-light.svg" alt="Tafsut samples from a weighted preset of 24 components. The generator highlights the models used for each sample and draws 16 numbered output series as they are generated.">
+  <img src="docs/generator-flow-light.svg" alt="Tafsut samples from a weighted preset of 24 components. The generator highlights the models used for each sample and draws eight numbered output series as they are generated.">
 </picture>
 
 ## Install
