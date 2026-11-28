@@ -141,8 +141,8 @@ reusable curves for seasonality, calendars, and impulses.
 
 Use one producer and one consumer per buffer directory on a local filesystem.
 
-[![A two-slot buffer fills and refills as the consumer advances. The freshness rate averages binary flags for each scored pass. Replay scores zero and switching to a newer generation scores one.](docs/streaming-flow-light.svg#gh-light-mode-only)](docs/streaming-flow-light.svg#gh-light-mode-only)
-[![A two-slot buffer fills and refills as the consumer advances. The freshness rate averages binary flags for each scored pass. Replay scores zero and switching to a newer generation scores one.](docs/streaming-flow-dark.svg#gh-dark-mode-only)](docs/streaming-flow-dark.svg#gh-dark-mode-only)
+[![The consumer replays batch 0 and then loads batch 1. One of the two scored passes uses a new generation, giving 50% freshness in the example window.](docs/streaming-flow-light.svg#gh-light-mode-only)](docs/streaming-flow-light.svg#gh-light-mode-only)
+[![The consumer replays batch 0 and then loads batch 1. One of the two scored passes uses a new generation, giving 50% freshness in the example window.](docs/streaming-flow-dark.svg#gh-dark-mode-only)](docs/streaming-flow-dark.svg#gh-dark-mode-only)
 
 ```sh
 tafsut-generate --output-dir training-buffer --batches 0 --rows 4096 --workers 4
@@ -154,9 +154,10 @@ manifests in generation order. Resolve each manifest's `path` relative to the
 buffer directory. After a pass, call `ready_batches(directory)` again. If no
 newer generation is ready, start another pass over the active array. The
 producer retains that generation until you acknowledge a newer one.
-To track freshness, score each pass after the initial load as `1` when it
-uses a newer generation and `0` when it replays the active one. The freshness
-rate is the fraction of scored passes that use a newer generation.
+To measure freshness over a window, score each pass after the initial load
+as `1` when it uses a newer generation or `0` when it replays the active one.
+Divide the number of fresh passes by the number of scored passes in that
+window. The two-pass example has one replay and one switch, giving 50%.
 
 When switching to a new batch, close any open handles and
 memory maps of older files and call `acknowledge(directory, generation_id)` from the
