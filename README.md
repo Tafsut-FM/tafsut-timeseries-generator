@@ -193,7 +193,7 @@ on FEV-Bench.
 [![Synthetic-only forecasting results on GIFT-Eval and FEV-Bench. The four panels compare Tafsut-Synth at 8K and 32K with Chronos-2 Synth, TabPFN-TS, and TempoPFN.](docs/synthetic-benchmark-dark.svg#gh-dark-mode-only)](docs/synthetic-benchmark-dark.svg#gh-dark-mode-only)
 
 Scores are geometric means of task error ratios relative to Seasonal Naive.
-Lower is better. The axes are cropped. Dashed TabPFN-TS markers on FEV-Bench
+Lower is better. The axes are cropped. Dashed TabPFN-TS bars on FEV-Bench
 show its published run with known-future covariates.
 
 [Original report figure](docs/synthetic-only-forecasting.png)
