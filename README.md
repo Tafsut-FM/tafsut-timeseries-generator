@@ -189,11 +189,14 @@ GIFT-Eval and FEV-Bench. At a shared 8K history cap, Tafsut-Synth reduces
 normalized MASE relative to Chronos-2 Synth by 2.65% on GIFT-Eval and 1.53%
 on FEV-Bench.
 
-[![Synthetic-only forecasting results on GIFT-Eval and FEV-Bench. The four panels compare Tafsut-Synth at 8K and 32K with Chronos-2 Synth, TabPFN-TS, and TempoPFN.](docs/synthetic-only-forecasting.png)](docs/synthetic-only-forecasting.png)
+[![Synthetic-only forecasting results on GIFT-Eval and FEV-Bench. The four panels compare Tafsut-Synth at 8K and 32K with Chronos-2 Synth, TabPFN-TS, and TempoPFN.](docs/synthetic-benchmark-light.svg#gh-light-mode-only)](docs/synthetic-benchmark-light.svg#gh-light-mode-only)
+[![Synthetic-only forecasting results on GIFT-Eval and FEV-Bench. The four panels compare Tafsut-Synth at 8K and 32K with Chronos-2 Synth, TabPFN-TS, and TempoPFN.](docs/synthetic-benchmark-dark.svg#gh-dark-mode-only)](docs/synthetic-benchmark-dark.svg#gh-dark-mode-only)
 
 Scores are geometric means of task error ratios relative to Seasonal Naive.
-Lower is better. The axes are cropped. Dashed TabPFN-TS bars on FEV-Bench
+Lower is better. The axes are cropped. Dashed TabPFN-TS markers on FEV-Bench
 show its published run with known-future covariates.
+
+[Original report figure](docs/synthetic-only-forecasting.png)
 
 ## License
 
