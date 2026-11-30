@@ -1,7 +1,7 @@
 # Tafsut online synthetic generator
 
 Generate univariate synthetic time series on demand for forecasting research.
-The default [counts-and-artifacts preset](src/tafsut_generator/default.json)
+The [default preset](src/tafsut_generator/default.json)
 contains the 24-component mixture described in the Tafsut technical report,
 including the five canonical processes at a combined weight of 5%.
 
@@ -196,8 +196,6 @@ on FEV-Bench.
 Scores are geometric means of task error ratios relative to Seasonal Naive.
 Lower is better. The axes are cropped. Dashed TabPFN-TS bars on FEV-Bench
 show its published run with known-future covariates.
-
-[Original report figure](docs/synthetic-only-forecasting.png)
 
 ## License
 
