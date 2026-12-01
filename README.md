@@ -2,7 +2,7 @@
 
 Generate univariate synthetic time series on demand for forecasting research.
 The [default preset](src/tafsut_generator/default.json)
-contains the 24-component mixture described in the Tafsut technical report,
+contains the 24-component mixture described in the [Tafsut technical report](https://arxiv.org/pdf/2611.38847),
 including the five canonical processes at a combined weight of 5%.
 
 [![Tafsut samples from a weighted preset of 24 components. The generator highlights the models used for each sample and draws eight numbered output series as they are generated.](docs/generator-flow-light.svg#gh-light-mode-only)](docs/generator-flow-light.svg#gh-light-mode-only)
