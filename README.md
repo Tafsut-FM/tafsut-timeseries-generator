@@ -144,6 +144,16 @@ Use one producer and one consumer per buffer directory on a local filesystem.
 [![The consumer replays batch 0 and then loads batch 1. One of the two scored passes uses a new generation, giving 50% freshness in the example window.](docs/streaming-flow-light.svg#gh-light-mode-only)](docs/streaming-flow-light.svg#gh-light-mode-only)
 [![The consumer replays batch 0 and then loads batch 1. One of the two scored passes uses a new generation, giving 50% freshness in the example window.](docs/streaming-flow-dark.svg#gh-dark-mode-only)](docs/streaming-flow-dark.svg#gh-dark-mode-only)
 
+During Tafsut-Synth training, **842 of 3,150 epochs (26.7%)** loaded a new
+generation of one million series. The [technical report](https://arxiv.org/pdf/2611.38847#page=32)
+counts the first load after a resume as neither fresh nor replayed. The upper
+graph shows the fraction of fresh epochs in each window, with the full-stage
+percentages in green. The lower graph shows the last 50 epochs of the
+highlighted stage.
+
+[![Tafsut-Synth buffer freshness by training stage. Fresh epochs accounted for 20.7% of base training, peaked at 50.0% at 32K and fell to 32.0% at 64K.](docs/training-freshness-light.svg#gh-light-mode-only)](docs/training-freshness-light.svg#gh-light-mode-only)
+[![Tafsut-Synth buffer freshness by training stage. Fresh epochs accounted for 20.7% of base training, peaked at 50.0% at 32K and fell to 32.0% at 64K.](docs/training-freshness-dark.svg#gh-dark-mode-only)](docs/training-freshness-dark.svg#gh-dark-mode-only)
+
 ```sh
 tafsut-generate --output-dir training-buffer --batches 0 --rows 4096 --workers 4
 ```
